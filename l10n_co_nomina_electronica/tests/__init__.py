@@ -236,3 +236,6 @@ from . import test_liquidacion_datos_externos
 from . import test_retiro_pila_ugpp          # Q-123
 from . import test_vacaciones_variable          # Q-116
 from . import test_liquidacion_aportes       # CC-06 + Q-08
+from . import test_dia31_ausencias           # .384
+from . import test_recibo_rehecho           # Q-28
+from . import test_lote_385           # prefijo NOM, filas de asistencia, aportes patronales

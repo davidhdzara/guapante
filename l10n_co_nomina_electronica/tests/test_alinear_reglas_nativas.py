@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """E-3a (doc 59 §20.2): las reglas nativas NET de nuestras estructuras dan el neto del modulo y `basic_wage` sale de la linea de sueldo del
 modulo. Hallazgo H-QA-017: la columna «Salario basico» (nativa: paid_amount = salario mensual repartido entre las horas del periodo) solo
-coincidia con CO_BASICO en periodos completos (Zapata, ingreso 12-jun: 318.346,36 vs 233.454,00). BASIC y GROSS nativas NO se tocan
+coincidia con CO_BASICO en periodos completos (un empleado, ingreso 12-jun: 318.346,36 vs 233.454,00). BASIC y GROSS nativas NO se tocan
 (la categoria GROSS alimenta la base de la retencion en la fuente: doc 59 §20.3)."""
 
 from datetime import date

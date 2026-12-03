@@ -313,6 +313,9 @@ class TestCalculoDelSalario(TransactionCase):
         for fila in self._filas(recibo).filtered('line_id'):
             self.assertTrue(fila.total or fila.ajustado, '%s: una fila en cero no se muestra' % fila.name)
             linea = fila.line_id
+            if linea.code in fila._APORTES_PATRONALES:          # los aportes de la empresa muestran % y base en vez de 100 % e importe: cambia la presentación, no el total
+                self.assertEqual((fila.name, fila.total), (linea.name, linea.total))
+                continue
             self.assertEqual((fila.name, fila.quantity, fila.rate, fila.amount, fila.total), (linea.name, linea.quantity, linea.rate, linea.amount, linea.total))
 
     def test_07_los_dias_cotizados_se_muestran_como_numero_y_coinciden_con_su_linea(self):

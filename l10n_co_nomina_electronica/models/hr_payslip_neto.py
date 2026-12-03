@@ -7,9 +7,9 @@ Defecto (reproducido por QA en dos liquidaciones reales): el motor de nómina ca
 decimales de la moneda. Las reglas de neto (``categories['DEV'] + categories['DEDU']``) sumaban los valores exactos, así que el
 neto guardado podía diferir en un centavo de la suma de las líneas que el recibo muestra y que el asiento contable lee:
 
-- Acevedo (recibo 63679): prima y cesantías valen 166.666,666…, cada una se guarda 166.666,67 (hacia arriba): neto 2.018.786,98
+- Empleado A: prima y cesantías valen 166.666,666…, cada una se guarda 166.666,67 (hacia arriba): neto 2.018.786,98
   frente a 2.018.786,99 de la suma de las líneas.
-- Orozco (empleado 51690): cesantías y prima valen 611.111,111… (hacia abajo) y vacaciones 559.316,875: neto 2.877.834,90
+- Empleado B: cesantías y prima valen 611.111,111… (hacia abajo) y vacaciones 559.316,875: neto 2.877.834,90
   frente a 2.877.834,91.
 
 El asiento nativo (``hr_payroll_account._prepare_slip_lines``) debita los devengados guardados y acredita las deducciones y el

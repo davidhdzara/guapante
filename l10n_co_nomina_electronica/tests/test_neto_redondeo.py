@@ -6,9 +6,9 @@ reglas de neto sumaban esos valores exactos y el neto guardado podía quedar un 
 lo que lee el asiento contable: débitos = devengados guardados; créditos = deducciones + neto guardados).
 
 Casos reales de QA (valores exactos calculados aparte, con Decimal, sin importar el módulo):
-- Acevedo (recibo 63679): prima y cesantías 166.666,666… (se guardan HACIA ARRIBA, .67), intereses 1.666,666…, vacaciones
+- Empleado A: prima y cesantías 166.666,666… (se guardan HACIA ARRIBA, .67), intereses 1.666,666…, vacaciones
   72.954,375: neto exacto 2.018.786,975 -> 2.018.786,98 guardado; suma de las líneas guardadas 2.018.786,99.
-- Orozco (empleado 51690, retiro 20-04-2026): cesantías y prima 611.111,111… (HACIA ABAJO, .11), intereses 22.407,407…,
+- Empleado B (retiro 20-04-2026): cesantías y prima 611.111,111… (HACIA ABAJO, .11), intereses 22.407,407…,
   vacaciones 559.316,875: neto exacto 2.877.834,9046 -> .90 guardado; suma de las líneas 2.877.834,91.
 El defecto no depende del sentido del redondeo: las pruebas cubren los dos.
 
@@ -101,14 +101,14 @@ class TestNetoRedondeo(TransactionCase):
         self.assertEqual(recibo._ne_redondear_moneda(611111.1111111), 611111.11)
 
     # ── casos reales: liquidación (ayudante, valores exactos de QA) ──
-    def _liquidacion_acevedo(self):
+    def _liquidacion_empleado_a(self):
         base = SMMLV_2026 + AUX_TRANSPORTE_2026                                  # 2.000.000
         return _totales(
             CO_LIQ_SALARIOS=SMMLV_2026, CO_LIQ_PRIMA=base / 360 * 30, CO_LIQ_CESANTIAS=base / 360 * 30,
             CO_LIQ_INT_CES=(base / 360 * 30) * 30 * 12 / 100 / 360, CO_LIQ_VACACIONES=SMMLV_2026 / 720 * 30,
             CO_LIQ_SALUD=-(SMMLV_2026 * 4 / 100), CO_LIQ_PENSION=-(SMMLV_2026 * 4 / 100))
 
-    def _liquidacion_orozco(self):
+    def _liquidacion_empleado_b(self):
         base = SMMLV_2026 + AUX_TRANSPORTE_2026
         salarios = SMMLV_2026 / 30 * 20                                          # 20 días de abril = 1.167.270
         return _totales(
@@ -116,20 +116,20 @@ class TestNetoRedondeo(TransactionCase):
             CO_LIQ_INT_CES=(base / 360 * 110) * 110 * 12 / 100 / 360, CO_LIQ_VACACIONES=SMMLV_2026 / 720 * 230,
             CO_LIQ_SALUD=-(salarios * 4 / 100), CO_LIQ_PENSION=-(salarios * 4 / 100))
 
-    def test_acevedo_el_neto_es_la_suma_de_las_lineas_redondeadas(self):
+    def test_empleado_a_el_neto_es_la_suma_de_las_lineas_redondeadas(self):
         """Redondeo hacia ARRIBA: el neto exacto 2.018.786,975 se guardaba .98; las líneas suman .99 (neto esperado de QA)."""
-        recibo = self._recibo(self.est_liquidacion, 'Acevedo', SMMLV_2026, date(2025, 6, 1), date(2026, 1, 30))
-        reglas = self._liquidacion_acevedo()
+        recibo = self._recibo(self.est_liquidacion, 'Empleado A', SMMLV_2026, date(2025, 6, 1), date(2026, 1, 30))
+        reglas = self._liquidacion_empleado_a()
         exacto = sum(r['total'] for r in reglas.values())
         neto = recibo._ne_neto_redondeado(reglas, 'DEV')
         self.assertAlmostEqual(neto, 2018786.99, places=2)
         # Lo que daba antes (el exacto redondeado): 2.018.786,98; está en el borde .975, por eso solo se exige que sea OTRO.
         self.assertNotAlmostEqual(float_round(exacto, precision_digits=2), neto, places=2)
 
-    def test_orozco_el_neto_es_la_suma_de_las_lineas_redondeadas(self):
+    def test_empleado_b_el_neto_es_la_suma_de_las_lineas_redondeadas(self):
         """Redondeo hacia ABAJO: el neto exacto 2.877.834,9046 se guardaba .90; las líneas suman .91."""
-        recibo = self._recibo(self.est_liquidacion, 'Orozco', SMMLV_2026, date(2025, 9, 1), date(2026, 4, 20))
-        reglas = self._liquidacion_orozco()
+        recibo = self._recibo(self.est_liquidacion, 'Empleado B', SMMLV_2026, date(2025, 9, 1), date(2026, 4, 20))
+        reglas = self._liquidacion_empleado_b()
         exacto = sum(r['total'] for r in reglas.values())
         neto = recibo._ne_neto_redondeado(reglas, 'DEV')
         self.assertAlmostEqual(neto, 2877834.91, places=2)
@@ -146,7 +146,7 @@ class TestNetoRedondeo(TransactionCase):
     def test_buenanos_control_el_neto_que_ya_cuadraba_no_cambia(self):
         """Caso de CONTROL de QA (empleado 51691, retiro 10-05-2026, 130 días): el neto exacto 2.620.638,0657 y la suma de
         las líneas guardadas (2.667.328,87 - 46.690,80) dan los dos 2.620.638,07: la corrección no debe alterarlo, y debe
-        seguir verde junto a Acevedo y Orozco (+0,01 cada uno)."""
+        seguir verde junto a Empleado A y Empleado B (+0,01 cada uno)."""
         recibo = self._recibo(self.est_liquidacion, 'Buenanos', SMMLV_2026, date(2025, 9, 1), date(2026, 5, 10))
         reglas = self._liquidacion_buenanos()
         lineas = {c: recibo._ne_redondear_moneda(r['total']) for c, r in reglas.items()}
@@ -160,18 +160,18 @@ class TestNetoRedondeo(TransactionCase):
         exacto = float_round(sum(r['total'] for r in reglas.values()), precision_digits=2)
         self.assertAlmostEqual(neto, exacto, places=2)                              # el neto de antes es el mismo
 
-    def test_las_lineas_de_acevedo_y_orozco_no_cambian(self):
+    def test_las_lineas_de_empleado_a_y_empleado_b_no_cambian(self):
         """El cambio no toca el importe de ninguna línea: solo cómo se suma el neto."""
         recibo = self._recibo(self.est_liquidacion, 'Importes', SMMLV_2026, date(2025, 6, 1), date(2026, 1, 30))
-        acevedo = {c: recibo._ne_redondear_moneda(r['total']) for c, r in self._liquidacion_acevedo().items()}
-        self.assertEqual(acevedo['CO_LIQ_PRIMA'], 166666.67)
-        self.assertEqual(acevedo['CO_LIQ_INT_CES'], 1666.67)
-        self.assertEqual(acevedo['CO_LIQ_VACACIONES'], 72954.38)
-        orozco = {c: recibo._ne_redondear_moneda(r['total']) for c, r in self._liquidacion_orozco().items()}
-        self.assertEqual(orozco['CO_LIQ_CESANTIAS'], 611111.11)
-        self.assertEqual(orozco['CO_LIQ_INT_CES'], 22407.41)
-        self.assertEqual(orozco['CO_LIQ_VACACIONES'], 559316.88)
-        self.assertEqual(orozco['CO_LIQ_SALARIOS'], 1167270.0)
+        empleado_a = {c: recibo._ne_redondear_moneda(r['total']) for c, r in self._liquidacion_empleado_a().items()}
+        self.assertEqual(empleado_a['CO_LIQ_PRIMA'], 166666.67)
+        self.assertEqual(empleado_a['CO_LIQ_INT_CES'], 1666.67)
+        self.assertEqual(empleado_a['CO_LIQ_VACACIONES'], 72954.38)
+        empleado_b = {c: recibo._ne_redondear_moneda(r['total']) for c, r in self._liquidacion_empleado_b().items()}
+        self.assertEqual(empleado_b['CO_LIQ_CESANTIAS'], 611111.11)
+        self.assertEqual(empleado_b['CO_LIQ_INT_CES'], 22407.41)
+        self.assertEqual(empleado_b['CO_LIQ_VACACIONES'], 559316.88)
+        self.assertEqual(empleado_b['CO_LIQ_SALARIOS'], 1167270.0)
 
     # ── los otros tres tipos de recibo (ayudante) ────────────────────
     def test_nomina_general_neto_de_las_lineas_redondeadas_hacia_arriba_y_hacia_abajo(self):
@@ -264,11 +264,11 @@ class TestNetoRedondeo(TransactionCase):
                 self.assertEqual(codigo_fuente, [esperado])
 
     # ── integración: compute_sheet() y el asiento ────────────────────
-    def test_liquidacion_estilo_acevedo_el_neto_guardado_es_la_suma_de_las_lineas_y_el_asiento_cuadra(self):
+    def test_liquidacion_estilo_empleado_a_el_neto_guardado_es_la_suma_de_las_lineas_y_el_asiento_cuadra(self):
         """Contrato de 1.750.905 (SMMLV 2026) con retiro el 30-ene-2026: prima y cesantías de 30 días sobre 2.000.000 =
-        166.666,666… (los tercios de Acevedo). Se compara con las líneas GUARDADAS."""
+        166.666,666… (los tercios de Empleado A). Se compara con las líneas GUARDADAS."""
         recibo = self._recibo(
-            self.est_liquidacion, 'LiqAcevedoIntegracion', SMMLV_2026, date(2025, 6, 1), date(2026, 1, 30),
+            self.est_liquidacion, 'LiqEmpleado AIntegracion', SMMLV_2026, date(2025, 6, 1), date(2026, 1, 30),
             date_start=date(2025, 6, 1))
         recibo.l10n_co_ne_liq_ces_fuera = True      # Q-134: las cesantías de 2025 no son lo que se prueba aquí
         recibo.compute_sheet()
@@ -281,9 +281,9 @@ class TestNetoRedondeo(TransactionCase):
         self._assert_cuadra(recibo)
 
     def test_liquidacion_retiro_en_abril_el_asiento_cuadra(self):
-        """Retiro el 20-abr-2026 (caso Orozco): redondeo hacia abajo."""
+        """Retiro el 20-abr-2026 (caso Empleado B): redondeo hacia abajo."""
         recibo = self._recibo(
-            self.est_liquidacion, 'LiqOrozcoIntegracion', SMMLV_2026, date(2025, 9, 1), date(2026, 4, 20),
+            self.est_liquidacion, 'LiqEmpleado BIntegracion', SMMLV_2026, date(2025, 9, 1), date(2026, 4, 20),
             date_start=date(2025, 9, 1))
         recibo.compute_sheet()
         self._assert_cuadra(recibo)

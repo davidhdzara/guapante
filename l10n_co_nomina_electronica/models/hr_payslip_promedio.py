@@ -106,7 +106,7 @@ class HrPayslipPromedio(models.Model):
         candidatos = self.sudo().search([
             ('contract_id', '=', self.contract_id.id), ('company_id', '=', self.company_id.id), ('struct_id', 'in', (nomina | bonificacion).ids), ('state', 'in', _CONFIRMADOS),
             ('credit_note', '=', False), ('l10n_co_ne_is_adjustment', '=', False), ('date_to', '>=', inicio), ('date_to', '<=', fin), ('id', 'not in', self.ids)], order='date_from, date_to, id')
-        candidatos = candidatos.filtered(lambda r: not r._ne_rete_reembolsado(self.browse()) and (r.struct_id == nomina or r.l10n_co_ne_is_salarial))
+        candidatos = candidatos._ne_sin_anulados().filtered(lambda r: (r.struct_id == nomina or r.l10n_co_ne_is_salarial))
         de_nomina, cubiertos = candidatos.filtered(lambda r: r.struct_id == nomina), set()
         for recibo in de_nomina:
             cubiertos |= self._ne_dias_comerciales_del_tramo(max(recibo.date_from, inicio), min(recibo.date_to, fin))

@@ -57,7 +57,7 @@ class HrPayslipPrimaTramos(models.Model):
             ('contract_id', '=', self.contract_id.id), ('company_id', '=', self.company_id.id), ('struct_id', '=', general.id), ('state', 'in', _CONFIRMADOS),
             ('credit_note', '=', False), ('l10n_co_ne_is_adjustment', '=', False), ('date_to', '>=', inicio), ('date_from', '<=', fin), ('id', 'not in', self.ids)],
             order='date_from, date_to, id')
-        recibos = recibos.filtered(lambda r: not r._ne_rete_reembolsado(self.browse()))
+        recibos = recibos._ne_sin_anulados()
         dias_mes = self._rule_parameter('l10n_co_dias_mes_comercial', self._ne_fecha_parametros())
         resultado = []
         for recibo in recibos:

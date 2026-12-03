@@ -30,7 +30,7 @@ class HrPayslipRetiro(models.Model):
         liquidacion = self.env.ref('l10n_co_nomina_electronica.hr_payroll_structure_co_liquidacion')
         confirmadas = self.sudo().search([
             ('contract_id', '=', contrato.id), ('struct_id', '=', liquidacion.id), ('state', 'in', ('done', 'paid')), ('credit_note', '=', False), ('l10n_co_ne_is_adjustment', '=', False)])
-        if confirmadas.filtered(lambda r: not r._ne_rete_reembolsado(self.browse())):
+        if confirmadas._ne_sin_anulados():
             return False
         return _('El contrato de %(empleado)s termina o terminó el %(fecha)s y no hay liquidación confirmada: va sin novedad de retiro. Si se retiró, confirme la liquidación y genere otra vez; si se prorrogó, actualice la fecha final.',
                  empleado=self.employee_id.name, fecha=format_date(self.env, contrato.date_end))

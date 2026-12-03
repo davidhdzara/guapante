@@ -223,6 +223,20 @@ class L10nCoPayslipConcepto(models.Model):
             fila.input_id.with_context(ne_sin_recalculo_hoja=True).unlink()
         return super().unlink()
 
+    @api.model
+    def _borrar_filas_de_asistencia(self):
+        """Las filas de días «Asistencia», festivo y descanso que quedaron guardadas en recibos calculados antes de Q-64: sin valor, en cualquier estado. Solo se borra la fila de la pestaña: no se recalcula ni se tocan líneas,
+        asiento ni XML."""
+        filas = self.sudo().search([('origen', '=', 'dias'), ('total', '=', 0.0)])
+        sobran = filas.browse()
+        for recibo in filas.slip_id:
+            tipos = recibo._ne_tipos_dias_de_asistencia()
+            nombres = set(tipos.mapped('name'))
+            sobran |= filas.filtered(lambda f: f.slip_id == recibo and (f.worked_day_id.work_entry_type_id in tipos if f.worked_day_id else f.name in nombres))
+        cantidad = len(sobran)
+        sobran.with_context(ne_regenerar_conceptos=True).unlink()
+        return cantidad
+
     # ── regeneración ────────────────────────────────────────────────────────────────────────────────────────────────────────────
     @api.model
     def _regenerar_de_recibos(self, recibos):

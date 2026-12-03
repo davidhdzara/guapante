@@ -95,6 +95,32 @@ class L10nCoPayslipCalculo(models.Model):
             grupos[clave]['lineas'].append(linea)
         return [(g['clave'], g['titulo'], g['lineas']) for g in sorted(grupos.values(), key=lambda g: (g['orden'], g['primera']))]
 
+    # Aporte de la empresa -> (línea que es su base, parámetro de la tarifa o None si la tarifa no es un parámetro fijo)
+    _APORTES_PATRONALES = {
+        'CO_SALUD_CIA': ('CO_IBC_SP', 'l10n_co_pct_salud_empleador'), 'CO_PENSION_CIA': ('CO_IBC_SP', 'l10n_co_pct_pension_empleador'), 'CO_ARL_CIA': ('CO_IBC_ARL', None),
+        'CO_CCF_CIA': ('CO_IBC_PARAF', 'l10n_co_pct_ccf'), 'CO_SENA_CIA': ('CO_IBC_PARAF', 'l10n_co_pct_sena'), 'CO_ICBF_CIA': ('CO_IBC_PARAF', 'l10n_co_pct_icbf')}
+
+    @api.model
+    def _base_y_porcentaje_patronal(self, recibo, linea):
+        """Solo presentación: en un aporte de la empresa, el % y en «Importe» la base (IBC). El total no cambia. Si base × % no da el total (el cierre del mes completó lo de otros recibos), el % queda en blanco."""
+        if linea.code not in self._APORTES_PATRONALES:
+            return {}
+        codigo_base, parametro = self._APORTES_PATRONALES[linea.code]
+        de_base = recibo.line_ids.filtered(lambda l: l.code == codigo_base)
+        if not de_base:
+            return {}
+        base = sum(de_base.mapped('total'))
+        if linea.code == 'CO_PENSION_CIA' and not recibo.company_id.l10n_co_ne_pension_patronal_sln:
+            base = max(0.0, base - sum(recibo.line_ids.filtered(lambda l: l.code == 'CO_IBC_SLN').mapped('total')))
+        if parametro:
+            pct = recibo._rule_parameter(parametro, recibo._ne_fecha_parametros())
+            if linea.code == 'CO_SALUD_CIA' and recibo._ne_regimen_cotizante()['etapa'] == 'lectiva':
+                pct += recibo._rule_parameter('l10n_co_pct_salud_empleado', recibo._ne_fecha_parametros())
+        else:
+            pct = recibo._ne_pct_arl()
+        cuadra = abs(base * pct / 100 - linea.total) <= 1.0
+        return {'quantity': 1.0, 'amount': base, 'rate': pct if cuadra else 0.0}
+
     @api.model
     def _valores_del_recibo(self, recibo):
         """Filas (lista de diccionarios) del recibo: cada sección con su título y sus conceptos; tras un concepto ajustado, una fila de nota con su
@@ -126,6 +152,7 @@ class L10nCoPayslipCalculo(models.Model):
                     'slip_id': recibo.id, 'sequence': siguiente(), 'name': linea.name, 'line_id': linea.id, 'salary_rule_id': regla.id,
                     'quantity': linea.quantity, 'unidad': regla.l10n_co_ne_unidad or False, 'rate': linea.rate, 'amount': linea.amount,
                     'total': linea.total, 'ajustado': bool(ajuste), 'cuenta': regla._ne_cuenta_contable(linea.total, recibo.company_id)})
+                valores[-1].update(self._base_y_porcentaje_patronal(recibo, linea))
                 if ajuste:
                     texto = _('Ajustado por la empresa.')
                     if ajuste.con_sugerido:

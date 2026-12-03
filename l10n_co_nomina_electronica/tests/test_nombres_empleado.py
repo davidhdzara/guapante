@@ -25,7 +25,7 @@ class TestSplitName(TransactionCase):
 
     def test_tres_palabras_es_ambiguo(self):
         self.assertFalse(any(dian_utils.split_name('Juan Carlos Pérez', _PARTICULAS).values()))
-        self.assertFalse(any(dian_utils.split_name('Mauricio Bedoya Gil', _PARTICULAS).values()))
+        self.assertFalse(any(dian_utils.split_name('Ramiro Ficticio Ejemplo', _PARTICULAS).values()))
 
     def test_particulas_son_ambiguas(self):
         self.assertFalse(any(dian_utils.split_name('María del Carmen López', _PARTICULAS).values()))
@@ -53,27 +53,27 @@ class TestNombresEmpleado(TransactionCase):
             'primer_apellido': 'García', 'segundo_apellido': 'López'})
 
     def test_create_deja_vacio_lo_ambiguo_y_exige_completar(self):
-        e = self._empleado('Mauricio Bedoya Gil')
+        e = self._empleado('Ramiro Ficticio Ejemplo')
         self.assertFalse(e.l10n_co_primer_apellido)
-        with self.assertRaisesRegex(UserError, 'Mauricio Bedoya Gil'):
+        with self.assertRaisesRegex(UserError, 'Ramiro Ficticio Ejemplo'):
             e._l10n_co_nombre_dian()
 
     def test_edicion_manual_es_la_fuente(self):
-        e = self._empleado('Mauricio Bedoya Gil')
-        e.write({'l10n_co_primer_nombre': 'Mauricio', 'l10n_co_primer_apellido': 'Bedoya',
-                 'l10n_co_segundo_apellido': 'Gil'})
-        self.assertEqual(e._l10n_co_nombre_dian()['segundo_apellido'], 'Gil')
+        e = self._empleado('Ramiro Ficticio Ejemplo')
+        e.write({'l10n_co_primer_nombre': 'Ramiro', 'l10n_co_primer_apellido': 'Ficticio',
+                 'l10n_co_segundo_apellido': 'Ejemplo'})
+        self.assertEqual(e._l10n_co_nombre_dian()['segundo_apellido'], 'Ejemplo')
 
     def test_create_respeta_campos_dados(self):
-        e = self._empleado('Mauricio Bedoya Gil', l10n_co_primer_nombre='Mauricio',
-                           l10n_co_otros_nombres='Bedoya', l10n_co_primer_apellido='Gil')
-        self.assertEqual(e.l10n_co_otros_nombres, 'Bedoya')
+        e = self._empleado('Ramiro Ficticio Ejemplo', l10n_co_primer_nombre='Ramiro',
+                           l10n_co_otros_nombres='Ficticio', l10n_co_primer_apellido='Ejemplo')
+        self.assertEqual(e.l10n_co_otros_nombres, 'Ficticio')
 
     def test_renombrar_no_pisa_lo_editado_a_mano(self):
-        e = self._empleado('Mauricio Bedoya Gil')
-        e.write({'l10n_co_primer_nombre': 'Mauricio', 'l10n_co_primer_apellido': 'Bedoya'})
-        e.write({'name': 'Mauricio Bedoya Gil Jr'})
-        self.assertEqual(e.l10n_co_primer_apellido, 'Bedoya')
+        e = self._empleado('Ramiro Ficticio Ejemplo')
+        e.write({'l10n_co_primer_nombre': 'Ramiro', 'l10n_co_primer_apellido': 'Ficticio'})
+        e.write({'name': 'Ramiro Ficticio Ejemplo Jr'})
+        self.assertEqual(e.l10n_co_primer_apellido, 'Ficticio')
 
     def test_renombrar_actualiza_lo_prellenado(self):
         e = self._empleado('María Rodríguez')
@@ -88,8 +88,8 @@ class TestNombresEmpleado(TransactionCase):
 
     def test_xml_trabajador_lee_los_campos(self):
         """_ne_trabajador() usa los campos del empleado, no el nombre partido."""
-        e = self._empleado('Mauricio Bedoya Gil')
-        e.write({'l10n_co_primer_nombre': 'Mauricio', 'l10n_co_otros_nombres': 'Andrés',
-                 'l10n_co_primer_apellido': 'Bedoya', 'l10n_co_segundo_apellido': 'Gil'})
+        e = self._empleado('Ramiro Ficticio Ejemplo')
+        e.write({'l10n_co_primer_nombre': 'Ramiro', 'l10n_co_otros_nombres': 'Andrés',
+                 'l10n_co_primer_apellido': 'Ficticio', 'l10n_co_segundo_apellido': 'Ejemplo'})
         nombre = e._l10n_co_nombre_dian()
         self.assertEqual(nombre['otros_nombres'], 'Andrés')

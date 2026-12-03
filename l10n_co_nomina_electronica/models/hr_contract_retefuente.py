@@ -101,7 +101,7 @@ class HrContractRetefuenteProcedure(models.Model):
         recibos = self.env['hr.payslip'].sudo().search([
             ('contract_id', '=', self.id), ('struct_id', 'in', [e.id for e in estructuras.values()]), ('state', 'in', ('done', 'paid')),
             ('date_to', '>=', desde), ('date_to', '<=', hasta)], order='date_to, id')
-        de_nomina = recibos.filtered(lambda r: r.struct_id in (estructuras['nomina'] | estructuras['liquidacion']) and not r.credit_note and not r._ne_rete_reembolsado(self.env['hr.payslip']))
+        de_nomina = recibos.filtered(lambda r: r.struct_id in (estructuras['nomina'] | estructuras['liquidacion']) and not r.credit_note)._ne_sin_anulados()
         cubiertos = set()
         for recibo in de_nomina:
             cubiertos |= recibo._ne_dias_comerciales_del_tramo(max(recibo.date_from, inicio), min(recibo.date_to, fin))

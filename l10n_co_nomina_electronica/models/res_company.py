@@ -466,7 +466,7 @@ class ResCompany(models.Model):
         # Notas de Ajuste (NA) en vez de la Temporal (PRE-NOM) en
         # producción y en staging.
         domain="[('code', '=', 'l10n_co_nomina.temporal')]",
-        help='Secuencia temporal utilizada para borradores y nóminas pendientes de validación (ej: PRE-NOM-00001).',
+        help='Secuencia temporal utilizada para borradores y nóminas pendientes de validación (ej: NOM0000000001).',
     )
 
     # ──────────────────────────────────────────────────────────────────

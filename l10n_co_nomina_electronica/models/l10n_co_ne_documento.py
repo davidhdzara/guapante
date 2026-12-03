@@ -587,7 +587,8 @@ class L10nCoNeDocumento(models.Model):
             ('company_id', '=', company.id), ('employee_id', '=', employee.id),
             ('credit_note', '=', False), ('state', '!=', 'cancel'), ('l10n_co_ne_is_adjustment', '=', False),
             ('date_to', '>=', period), ('date_to', '<=', fin), ('id', 'not in', entran.ids)])
-        return faltan.filtered(lambda s: not self._ne_motivo_no_entra(s) and not self._ne_tiene_fecha_pago(s))
+        faltan = faltan.filtered(lambda s: not self._ne_motivo_no_entra(s) and not self._ne_tiene_fecha_pago(s))
+        return faltan - faltan._ne_reembolsos(con_pagados=True)[0].with_env(faltan.env)          # Q-28: lo anulado por un reembolso confirmado ya no está pendiente de pago
 
     @api.model
     def _ne_dias_sin_nomina(self, company, employee, period):
@@ -598,7 +599,7 @@ class L10nCoNeDocumento(models.Model):
         recibos = self.env['hr.payslip'].sudo().search([
             ('company_id', '=', company.id), ('employee_id', '=', employee.id), ('struct_id', 'in', estructuras), ('state', 'in', ('done', 'paid')),
             ('credit_note', '=', False), ('l10n_co_ne_is_adjustment', '=', False), ('date_from', '<=', fin), ('date_to', '>=', period)])
-        recibos = recibos.filtered(lambda r: not r._ne_rete_reembolsado(self.env['hr.payslip']))
+        recibos = recibos._ne_sin_anulados()
         faltan = []
         contratos = self.env['hr.contract'].sudo().search([
             ('company_id', '=', company.id), ('employee_id', '=', employee.id), ('state', 'in', ('open', 'close')), ('date_start', '<=', fin),
@@ -1166,7 +1167,7 @@ class L10nCoNeDocumento(models.Model):
         anual = self.env.ref('l10n_co_nomina_electronica.hr_payroll_structure_co_cesantias')
         confirmados = Recibo.search([
             ('contract_id', 'in', contratos.ids), ('struct_id', '=', anual.id), ('state', 'in', ('done', 'paid')), ('credit_note', '=', False),
-            ('date_to', '>=', inicio), ('date_to', '<=', fin)]).filtered(lambda r: not r._ne_rete_reembolsado(Recibo.browse()))
+            ('date_to', '>=', inicio), ('date_to', '<=', fin)])._ne_sin_anulados()
         if not contratos - confirmados.contract_id:
             return ''
         return _('Falta el recibo de cesantías anuales de %(anio)s de %(empleado)s, que se informa en este documento: genérelo con la estructura «Cesantías Anuales» y confírmelo antes de transmitir diciembre; después solo entra con una nota de ajuste.',

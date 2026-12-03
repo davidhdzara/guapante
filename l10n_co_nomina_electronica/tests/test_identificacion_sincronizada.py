@@ -109,8 +109,7 @@ class TestIdentificacionSincronizada(TransactionCase):
 
     def _desincronizar_por_sql(self, employee, vat_contacto):
         """.93 (hallazgo de Tech Lead en staging): esta prueba simulaba el
-        estado de 2 empleados reales (Andres Felipe Zapata, Diana Cristina Gil
-        Posada) usando sus números REALES como valores de prueba -- al correr
+        estado de 2 empleados reales (dos empleados) usando sus números REALES como valores de prueba -- al correr
         contra una copia de la base real de Guapante (ver AUD-DIAN-34 en
         test_dian_matching.py), esos valores colisionaban con datos de verdad
         en la base y la prueba dependía de ellos en vez de ser autosuficiente.

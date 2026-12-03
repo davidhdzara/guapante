@@ -47,7 +47,7 @@ class HrPayslipCesantiasPendientes(models.Model):
         """Las liquidaciones confirmadas y no reembolsadas que pagaron el recibo anual ``self``."""
         self.ensure_one()
         liquidaciones = self.sudo().search([('l10n_co_ne_liq_ces_ids', 'in', self.ids), ('state', 'in', _CONFIRMADOS), ('credit_note', '=', False)])
-        return liquidaciones.filtered(lambda l: not l._ne_rete_reembolsado(self.browse()))
+        return liquidaciones._ne_sin_anulados()
 
     def _ne_liq_ces_anteriores(self):
         """Para una liquidación: ``(pendientes, consignadas, sin_recibo)``. ``pendientes``: recibos anuales confirmados de años anteriores al retiro, sin fecha de consignación y que no pagó otra liquidación.
@@ -60,7 +60,7 @@ class HrPayslipCesantiasPendientes(models.Model):
         anual = self.env.ref(_ANUAL)
         anteriores = self.sudo().search([
             ('contract_id', '=', contrato.id), ('company_id', '=', self.company_id.id), ('struct_id', '=', anual.id), ('state', 'in', _CONFIRMADOS), ('credit_note', '=', False),
-            ('date_to', '<', date(retiro.year, 1, 1))], order='date_to, id').filtered(lambda r: not r._ne_rete_reembolsado(self.browse()))
+            ('date_to', '<', date(retiro.year, 1, 1))], order='date_to, id')._ne_sin_anulados()
         consignadas = anteriores.filtered('l10n_co_ne_ces_consignada_el')
         pendientes = (anteriores - consignadas).filtered(
             lambda r: not r.company_id.currency_id.is_zero(r.l10n_co_ne_ces_valor) and not (r._ne_ces_pagadas_por() - self.sudo()))
@@ -69,9 +69,9 @@ class HrPayslipCesantiasPendientes(models.Model):
         sin_recibo = False
         if contrato.date_start and contrato.date_start <= fin and not anteriores.filtered(lambda r: r.date_to.year == anio) and self._ne_contrato_causa_cesantias(contrato, retiro):          # la tabla vigente al retiro: la de un año sin parámetros no se supone
             mes, dia = self._rule_parameter('l10n_co_cesantias_plazo_consignacion', retiro)
-            con_nominas = self.sudo().search_count([
+            con_nominas = self.sudo().search([
                 ('contract_id', '=', contrato.id), ('company_id', '=', self.company_id.id), ('struct_id', '=', self.env.ref('l10n_co_nomina_electronica.hr_payroll_structure_co_nomina').id),
-                ('state', 'in', _CONFIRMADOS), ('credit_note', '=', False), ('date_to', '>=', date(anio, 1, 1)), ('date_to', '<=', fin)])
+                ('state', 'in', _CONFIRMADOS), ('credit_note', '=', False), ('date_to', '>=', date(anio, 1, 1)), ('date_to', '<=', fin)])._ne_sin_anulados()
             sin_recibo = (anio, bool(retiro <= date(retiro.year, mes, dia) or con_nominas))
         return pendientes, consignadas, sin_recibo
 

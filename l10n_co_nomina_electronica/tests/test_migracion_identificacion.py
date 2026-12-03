@@ -72,7 +72,7 @@ class TestMigracionIdentificacion(TransactionCase):
         )
 
     def test_migracion_tipo_nit_no_se_toca(self):
-        """Caso real citado por Tech Lead (Diana Cristina Gil Posada): tipo
+        """Caso real citado por Tech Lead (empleada ficticia): tipo
         NIT ya corregido a mano por RRHH -- la migración nunca debe
         tocarlo, solo el caso VAT genérico."""
         employee = self._make_employee(

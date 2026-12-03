@@ -60,7 +60,7 @@ class HrPayslipCesantias(models.Model):
         """Recibos anuales confirmados o pagados, no reembolsados y con cesantías, de las compañías activas."""
         anual = self.env.ref(_ESTRUCTURA)
         recibos = self.search([('struct_id', '=', anual.id), ('state', 'in', _CONFIRMADOS), ('credit_note', '=', False), ('company_id', 'in', self.env.companies.ids)])
-        return recibos.filtered(lambda r: not r._ne_rete_reembolsado(self.browse()) and not r.company_id.currency_id.is_zero(r.l10n_co_ne_ces_valor))
+        return recibos._ne_sin_anulados().filtered(lambda r: not r.company_id.currency_id.is_zero(r.l10n_co_ne_ces_valor))
 
     @api.model
     def _ne_accion_consignacion_cesantias(self, recibos=None):
@@ -165,7 +165,7 @@ class HrPayslipCesantias(models.Model):
         recibos = self.sudo().search([
             ('contract_id', '=', self.contract_id.id), ('company_id', '=', self.company_id.id), ('struct_id', '=', general.id), ('state', 'in', _CONFIRMADOS),
             ('credit_note', '=', False), ('l10n_co_ne_is_adjustment', '=', False), ('date_to', '>=', desde), ('date_to', '<=', fin), ('id', 'not in', self.ids)])
-        recibos = recibos.filtered(lambda r: not r._ne_rete_reembolsado(self.browse()))
+        recibos = recibos._ne_sin_anulados()
         sueldos = recibos.line_ids.filtered(lambda l: l.code == 'CO_BASICO' and l.quantity)
         dias_mes = self._rule_parameter('l10n_co_dias_mes_comercial', self._ne_fecha_parametros())
         tres_meses = fin - relativedelta(months=3) + timedelta(days=1)
@@ -384,7 +384,7 @@ class HrPayslipCesantias(models.Model):
             anio = recibo.date_to.year
             cesantias = self.sudo().search([
                 ('contract_id', '=', recibo.contract_id.id), ('company_id', '=', recibo.company_id.id), ('struct_id', '=', anual.id), ('state', 'in', _CONFIRMADOS),
-                ('credit_note', '=', False), ('date_to', '>=', date(anio, 1, 1)), ('date_to', '<=', date(anio, 12, 31))]).filtered(lambda r: not r._ne_rete_reembolsado(self.browse()))
+                ('credit_note', '=', False), ('date_to', '>=', date(anio, 1, 1)), ('date_to', '<=', date(anio, 12, 31))])._ne_sin_anulados()
             if cesantias:
                 datos = {'anio': anio, 'empleado': recibo.employee_id.name, 'cesantias': ', '.join(c.number or c.name for c in cesantias)}
                 if recibo.struct_id == general:

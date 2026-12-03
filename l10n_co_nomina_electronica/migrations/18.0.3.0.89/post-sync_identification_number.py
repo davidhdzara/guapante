@@ -25,8 +25,7 @@ no se usa para probar", CLAUDE.md).
 
 .94 (2026-10-11, hallazgo de Tech Lead en producción, solo lectura): de los
 18 empleados de Guapante, 16 contactos tienen tipo de identificación VAT
-(genérico, el default de l10n_latam_base), 1 tiene NIT (Diana Cristina Gil
-Posada, lo corrige RRHH a mano) y 1 ya tiene Cédula de ciudadanía. Sin
+(genérico, el default de l10n_latam_base), 1 tiene NIT (un empleado, lo corrige RRHH a mano) y 1 ya tiene Cédula de ciudadanía. Sin
 backfill, los 16 con VAT se quedarían sin código DIAN
 (l10n_co_ne_dian_document_code) y ningún XML suyo podría generarse. Se
 agrega un segundo backfill, mismo principio que el del número: solo toca el

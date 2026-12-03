@@ -1607,7 +1607,15 @@ class HrPayslip(models.Model):
         self.ensure_one()
         return sorted((linea.code, float_round(signo * linea.total, precision_digits=2)) for linea in self.sudo().line_ids if not float_is_zero(linea.total, precision_digits=2))
 
-    def _ne_reembolsos(self):
+    def _ne_sin_anulados(self):
+        """Q-28: ``self`` sin lo que un reembolso confirmado anuló. Primero el par exacto (``_ne_reembolsos``: así el recibo rehecho del mismo periodo sí cuenta y el original no); con duda sobre qué anuló, se conserva la regla
+        de neteo (``_ne_rete_reembolsado``)."""
+        if not self:
+            return self
+        resto = self - self._ne_reembolsos(con_pagados=True)[0].with_env(self.env)
+        return resto.filtered(lambda r: not r._ne_rete_reembolsado(self.browse()))
+
+    def _ne_reembolsos(self, con_pagados=False):
         """``(anulados, dudas)``: de ``self``, los recibos que un reembolso confirmado anuló, y un texto por cada reembolso confirmado del que NO se puede saber qué recibo anuló (quien arma o envía un XML se detiene con él).
 
         Odoo no enlaza el reembolso con su original (``refund_sheet`` copia el recibo y niega sus líneas). Regla: un reembolso solo anula un recibo del mismo pago (empleado, compañía, contrato, estructura y fechas) creado
@@ -1677,7 +1685,8 @@ class HrPayslip(models.Model):
         propios_hallados = self & hallados.with_env(self.env)
         pagados = propios_hallados.filtered(lambda r: r.sudo()._ne_figura_pagado())          # .341: un recibo pagado no se saca solo: se detiene y dice las dos salidas
         dudas += [self._ne_freno_por_pagado(recibo.sudo(), anulado_por[recibo.id]) for recibo in pagados]
-        return propios_hallados - pagados, dudas
+        # ``con_pagados`` (Q-28): para sumar y para dejar rehacer, un original pagado y reembolsado también está anulado; el freno por pagado es solo de lo que viaja en el XML.
+        return propios_hallados if con_pagados else propios_hallados - pagados, dudas
 
     def _ne_figura_pagado(self):
         """Estado «Pagado» o, confirmado, con fecha de pago según la fuente de la compañía (con «Pagos de Contabilidad», un pago conciliado con su neto: un cruce contra el asiento del reembolso no es un pago)."""
@@ -2191,6 +2200,29 @@ class HrPayslip(models.Model):
             'esta versión. Abra cada recibo, pulse «Calcular hoja», revise las líneas y vuelva a confirmar. «Recalcular la hoja entera» además rehace los días trabajados y descarta los que se '
             'hayan editado a mano.', cantidad=len(viejos), recibos='\n'.join(lineas)))
 
+    @api.model
+    def _ne_migrar_prefijo_temporal(self, viejo='PRE-NOM', nuevo='NOM'):
+        """El prefijo temporal pasa de ``viejo`` a ``nuevo``: las secuencias que lo tenían exactamente y los recibos ya numerados (``number`` y consecutivo temporal a la vez). No se renombra el número que choque con otro recibo
+        ni el que haya viajado a la DIAN; el consecutivo oficial y los documentos no se tocan, ni asientos ni PDF ya guardados. Devuelve ``(renombrados, omitidos)``."""
+        self.env['ir.sequence'].sudo().search([('code', '=', 'l10n_co_nomina.temporal'), ('prefix', '=', viejo)]).write({'prefix': nuevo})
+        self.flush_model(['number', 'l10n_co_ne_consecutive'])
+        cr = self.env.cr
+        cr.execute('SELECT id, company_id, number, l10n_co_ne_consecutive FROM hr_payslip WHERE number LIKE %s OR l10n_co_ne_consecutive LIKE %s ORDER BY id', (viejo + '%', viejo + '%'))
+        renombrados, omitidos = [], []
+        for slip_id, company_id, number, consecutivo in cr.fetchall():
+            cambios = {campo: nuevo + valor[len(viejo):] for campo, valor in (('number', number), ('l10n_co_ne_consecutive', consecutivo)) if valor and valor.startswith(viejo)}
+            nuevos = list(set(cambios.values()))
+            cr.execute('SELECT 1 FROM hr_payslip WHERE id != %s AND company_id = %s AND (number IN %s OR l10n_co_ne_consecutive IN %s) LIMIT 1', (slip_id, company_id, tuple(nuevos), tuple(nuevos)))
+            choca = cr.fetchone()
+            viajo = self.env['l10n.co.ne.consecutivo'].sudo().search_count([('company_id', '=', company_id), ('numero', 'in', [v for v in (number, consecutivo) if v and v.startswith(viejo)] + nuevos)])
+            if choca or viajo:
+                omitidos.append((slip_id, number, 'choca con otro recibo' if choca else 'viajó a la DIAN'))
+                continue
+            cr.execute('UPDATE hr_payslip SET %s WHERE id = %%s' % ', '.join('%s = %%s' % campo for campo in cambios), (*cambios.values(), slip_id))
+            renombrados.append((slip_id, number, cambios.get('number', number)))
+        self.invalidate_model(['number', 'l10n_co_ne_consecutive'])
+        return renombrados, omitidos
+
     def action_payslip_done(self):
         """
         Sobrescribe la confirmación de la nómina para asignar el consecutivo
@@ -2236,7 +2268,8 @@ class HrPayslip(models.Model):
         for rec in colombia:
             company = rec.company_id
             if company.l10n_co_ne_pre_sequence_id:
-                if not rec.l10n_co_ne_consecutive or rec.l10n_co_ne_consecutive.startswith('PRE-NOM'):
+                prefijo = company.l10n_co_ne_pre_sequence_id.prefix          # el temporal se reconoce por el prefijo de SU secuencia, no por un texto fijo
+                if not rec.l10n_co_ne_consecutive or (prefijo and rec.l10n_co_ne_consecutive.startswith(prefijo)):
                     temporal_number = company.l10n_co_ne_pre_sequence_id.next_by_id()
                     rec.number = temporal_number
                     rec.l10n_co_ne_consecutive = temporal_number
@@ -2384,6 +2417,7 @@ class HrPayslip(models.Model):
                 ('date_from', '<=', slip.date_to),
                 ('date_to', '>=', slip.date_from),
             ])
+            otros -= otros._ne_reembolsos(con_pagados=True)[0].with_env(otros.env)          # Q-28: el original que un reembolso confirmado anuló no impide confirmar el rehecho; con duda sigue bloqueando
             # Recibos del mismo lote que se confirman a la vez.
             otros |= (vigentes - slip).filtered(
                 lambda o: o.employee_id == slip.employee_id
@@ -2905,8 +2939,9 @@ class HrPayslip(models.Model):
             candidatos = self.search(dominio + [('paid_date', '=', fecha)])
         else:
             candidatos = self.search(dominio)
-        return candidatos.filtered(lambda s: not s._ne_fecha_de_devengo() and s._ne_fecha_pago_o_falso() == fecha).sorted(
-            lambda s: (s.date_to, s.id))
+        grupo = candidatos.filtered(lambda s: not s._ne_fecha_de_devengo() and s._ne_fecha_pago_o_falso() == fecha)
+        grupo -= (grupo - self)._ne_reembolsos(con_pagados=True)[0].with_env(grupo.env)          # Q-28: el original anulado no se junta con el rehecho en el mismo comprobante
+        return grupo.sorted(lambda s: (s.date_to, s.id))
 
     @api.model
     def _ne_comprobantes(self, recibos):
@@ -3534,7 +3569,7 @@ class HrPayslip(models.Model):
             ('credit_note', '=', False),
             ('l10n_co_ne_is_adjustment', '=', False),
         ])
-        for previo in previos:
+        for previo in previos._ne_sin_anulados():
             disfrutados += sum(
                 previo.input_line_ids.filtered(lambda i: i.code == 'CO_VAC').mapped('amount'))
             compensado_dinero += sum(
@@ -3646,7 +3681,7 @@ class HrPayslip(models.Model):
             fin_semestre = date(retiro.year, 6, 30) if retiro.month <= 6 else date(retiro.year, 12, 31)
             primas = self.sudo().search([
                 ('contract_id', '=', contrato.id), ('struct_id', '=', prima.id), ('state', 'in', ('done', 'paid')), ('credit_note', '=', False),
-                ('date_to', '>=', inicio_semestre), ('date_to', '<=', fin_semestre)]).filtered(lambda r: not r._ne_rete_reembolsado(self.browse()))
+                ('date_to', '>=', inicio_semestre), ('date_to', '<=', fin_semestre)])._ne_sin_anulados()
             if primas:
                 raise UserError(encabezado + _(
                     'ya hay una prima confirmada de ese semestre: %s. La liquidación calcula la prima desde el inicio del semestre y la pagaría otra vez. Reembólsela (y confirme el reembolso) antes de liquidar.',
@@ -3654,7 +3689,7 @@ class HrPayslip(models.Model):
             anual = self.env.ref('l10n_co_nomina_electronica.hr_payroll_structure_co_cesantias')
             cesantias = self.sudo().search([
                 ('contract_id', '=', contrato.id), ('struct_id', '=', anual.id), ('state', 'in', ('done', 'paid')), ('credit_note', '=', False),
-                ('date_to', '>=', date(retiro.year, 1, 1)), ('date_to', '<=', date(retiro.year, 12, 31))]).filtered(lambda r: not r._ne_rete_reembolsado(self.browse()))
+                ('date_to', '>=', date(retiro.year, 1, 1)), ('date_to', '<=', date(retiro.year, 12, 31))])._ne_sin_anulados()
             if cesantias:
                 raise UserError(encabezado + _(
                     'ya hay un recibo de cesantías anuales confirmado de ese año: %s. La liquidación calcula las cesantías desde el 1 de enero y las pagaría otra vez. Reembólselo (y confirme el reembolso) antes de liquidar.',
@@ -3672,7 +3707,7 @@ class HrPayslip(models.Model):
             confirmadas = self.sudo().search([
                 ('contract_id', '=', recibo.contract_id.id), ('company_id', '=', recibo.company_id.id), ('struct_id', '=', liquidacion.id), ('state', 'in', ('done', 'paid')),
                 ('credit_note', '=', False), ('l10n_co_ne_is_adjustment', '=', False), ('id', 'not in', recibo.ids)], order='date_to, id')
-            for liq in confirmadas:
+            for liq in confirmadas._ne_sin_anulados():
                 retiro = liq.date_to
                 desde = max(retiro.replace(day=1), recibo.contract_id.date_start)
                 if recibo.date_from > retiro:
@@ -3777,7 +3812,7 @@ class HrPayslip(models.Model):
         # festivo o un día no laboral dentro de la ausencia).
         for codigo in _NOVEDAD_AUSENCIA_CALENDARIO_CODES:
             dias_excluidos += self._ne_ausencia_calendario(codigo)[0]
-        return dias_bajo_contrato - dias_excluidos
+        return dias_bajo_contrato - min(dias_excluidos, dias_bajo_contrato)          # .384: el sueldo nunca es negativo (un día hábil el 31 con el 30 ya ocupado)
 
     # ──────────────────────────────────────────────────────────────────────
     # .280 (doc 68, Fase 1): pestaña «Días trabajados» desde los días PAGADOS, no desde las horas de las entradas de trabajo
@@ -4255,24 +4290,39 @@ class HrPayslip(models.Model):
         # de más. request_date_from/request_date_to son las fechas puras que el usuario
         # pidió (sin conversión de huso horario) -- misma lección ya aplicada a hr.leave en
         # otras partes del módulo.
-        leaves = self.env['hr.leave'].search([
+        # .384: las ausencias de días corridos que se siguen sin hueco (una prórroga, o maternidad tras incapacidad) se cuentan como UNA sola cadena y a cada una le toca la diferencia: contadas por separado, el día 31
+        # (que vale lo mismo que el 30) se pagaba otra vez y el sueldo salía negativo.
+        todas = self.env['hr.leave'].search([
             ('employee_id', '=', self.employee_id.id),
             ('state', '=', 'validate'),
-            ('holiday_status_id.work_entry_type_id.code', '=', work_entry_code),
+            ('holiday_status_id.work_entry_type_id.code', 'in', list(_NOVEDAD_AUSENCIA_CALENDARIO_CODES)),
             ('request_date_from', '<=', self.date_to),
             ('request_date_to', '>=', self.date_from),
-        ])
+        ]).sorted(lambda l: (l.request_date_from, l.id))
 
         detalle = []
         dias_totales = 0
-        for leave in leaves:
-            leave_ini = leave.request_date_from
-            leave_fin = leave.request_date_to
-            dias = self._ne_dias_corridos_en_tramo(leave_ini, leave_fin, tramo_ini, tramo_fin, dias_mes)
+        cadena_ini = cadena_fin = None
+        for leave in todas:
+            ini, fin = max(leave.request_date_from, tramo_ini), min(leave.request_date_to, tramo_fin)
+            if ini > fin:
+                continue
+            if cadena_fin is None or ini > cadena_fin + timedelta(days=1):
+                cadena_ini, antes = ini, 0
+            else:
+                antes = self._ne_dias_corridos_en_tramo(cadena_ini, cadena_fin, tramo_ini, tramo_fin, dias_mes)
+                ini = max(ini, cadena_fin + timedelta(days=1))
+            cadena_fin = max(fin, cadena_fin or fin)
+            if leave.holiday_status_id.work_entry_type_id.code != work_entry_code or ini > fin:
+                continue
+            dias = self._ne_dias_corridos_en_tramo(cadena_ini, cadena_fin, tramo_ini, tramo_fin, dias_mes) - antes
             if dias > 0:
-                detalle.append((leave, dias, max(leave_ini, tramo_ini), min(leave_fin, tramo_fin)))
+                detalle.append((leave, dias, max(leave.request_date_from, tramo_ini), fin))
                 dias_totales += dias
-        return dias_totales, detalle
+            elif detalle and detalle[-1][3] + timedelta(days=1) >= ini:          # la prórroga que solo aporta el 31: el tramo anterior llega hasta ese día, para que no desaparezca del reporte
+                anterior = detalle[-1]
+                detalle[-1] = (anterior[0], anterior[1], anterior[2], fin)
+        return dias_totales, detalle[::-1]          # como antes: de la más reciente a la más antigua
 
     def _ne_dias_habiles_excluidos(self, codigos, valores=None):
         """Dias HABILES de las ausencias de worked_days (CO_VAC, CO_LIC_REM, CO_LIC_NR y tipos

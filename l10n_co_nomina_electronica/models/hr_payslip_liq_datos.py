@@ -117,7 +117,7 @@ class HrPayslipLiquidacionDatos(models.Model):
             ('contract_id', '=', self.contract_id.id), ('company_id', '=', self.company_id.id), ('struct_id', '=', general.id), ('state', 'in', _CONFIRMADOS),
             ('credit_note', '=', False), ('l10n_co_ne_is_adjustment', '=', False), ('date_to', '>=', inicio), ('date_from', '<=', fin)])
         dias = self._ne_dias_comerciales_del_tramo(inicio, fin)
-        for recibo in recibos.filtered(lambda r: not r._ne_rete_reembolsado(self.browse())):
+        for recibo in recibos._ne_sin_anulados():
             dias -= self._ne_dias_comerciales_del_tramo(max(recibo.date_from, inicio), min(recibo.date_to, fin))
         return dias
 

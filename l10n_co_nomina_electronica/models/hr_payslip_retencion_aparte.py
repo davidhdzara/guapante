@@ -179,7 +179,7 @@ class HrPayslipRetencionAparte(models.Model):
         recibos = self._ne_rete_otros_confirmados(inicio, fin, [('contract_id', '=', self.contract_id.id), ('struct_id', 'in', estructuras.ids)])
         general = self.env.ref('l10n_co_nomina_electronica.hr_payroll_structure_co_nomina')
         cubiertos = set()
-        for recibo in recibos.filtered(lambda r: r.struct_id == general and not r.credit_note and not r._ne_rete_reembolsado(self.browse())):
+        for recibo in recibos.filtered(lambda r: r.struct_id == general and not r.credit_note)._ne_sin_anulados():
             cubiertos |= self._ne_dias_comerciales_del_tramo(max(recibo.date_from, inicio), min(recibo.date_to, fin))
         faltan, meses, mes = [], 0, inicio.replace(day=1)
         while mes <= fin:
