@@ -7,6 +7,9 @@ verificacion: metodo de calculo y aplicacion/reversion sobre asignaciones
 reales; la regla salarial completa se prueba al correr -u + suite en servidor.
 """
 
+import importlib.util
+import os
+
 from odoo.exceptions import UserError
 from odoo.tests.common import TransactionCase, tagged
 
@@ -147,6 +150,105 @@ class TestLibranzasNominaReal(TransactionCase):
 
     def _linea(self, slip, code):
         return slip.line_ids.filtered(lambda l: l.code == code)
+
+    def test_la_novedad_libranzas_no_se_ofrece_y_con_valor_detiene_el_recibo(self):
+        """H-F5-11: ninguna regla lee la novedad «Libranzas»; la libranza se descuenta desde la asignación salarial."""
+        tipo = self.env.ref('l10n_co_nomina_electronica.input_co_libranzas')
+        self.assertFalse(tipo.active)
+        self.assertFalse(self.env.ref('l10n_co_nomina_electronica.hr_salary_rule_co_libranzas').l10n_co_ne_alimentada_por_novedad, '«Conceptos de pago» no la ofrece')
+        self.assertFalse(self.env['hr.payslip.input.type'].search([('code', '=', 'CO_LIBRANZAS')]))
+        slip = self._payslip('NovedadLibranza')
+        slip.write({'input_line_ids': [(0, 0, {'input_type_id': tipo.id, 'amount': 200000.0})]})
+        with self.assertRaisesRegex(UserError, 'asignación salarial'):
+            slip.compute_sheet()
+        with self.assertRaisesRegex(UserError, 'asignación salarial'):
+            slip.action_payslip_done()
+        slip.input_line_ids.amount = 0.0          # sin valor no hay descuento que se pierda
+        slip.compute_sheet()
+        self.assertFalse(self._linea(slip, 'CO_LIBRANZAS'))
+
+    def test_una_regla_propia_que_lee_la_novedad_libranzas_sigue_descontando(self):
+        tipo = self.env.ref('l10n_co_nomina_electronica.input_co_libranzas')
+        regla = self.env['hr.salary.rule'].create({
+            'name': 'Libranza Propia', 'code': 'X_LIBRANZA_PROPIA', 'struct_id': self.structure.id, 'sequence': 119,
+            'category_id': self.env.ref('l10n_co_nomina_electronica.hr_salary_rule_category_deducciones').id,
+            'condition_select': 'python', 'condition_python': "result = 'CO_LIBRANZAS' in inputs and inputs['CO_LIBRANZAS'].amount > 0",
+            'amount_select': 'code', 'amount_python_compute': "result = -inputs['CO_LIBRANZAS'].amount"})
+        self.assertTrue(regla._ne_alguna_lee_la_novedad('CO_LIBRANZAS'))
+        self.assertFalse(regla._ne_alguna_lee_la_novedad('CO_LIBRAN'))
+        slip = self._payslip('ReglaPropia')
+        slip.write({'input_line_ids': [(0, 0, {'input_type_id': tipo.id, 'amount': 200000.0})]})
+        slip.compute_sheet()
+        self.assertAlmostEqual(self._linea(slip, 'X_LIBRANZA_PROPIA').total, -200000.0, delta=0.01)
+
+    def test_la_novedad_libranzas_se_reconoce_en_cualquier_expresion_de_la_regla(self):
+        """H-F5-11: una regla propia por porcentaje, por rango o con la cantidad tomada de la novedad también la lee."""
+        base = {'struct_id': self.structure.id, 'sequence': 119, 'category_id': self.env.ref('l10n_co_nomina_electronica.hr_salary_rule_category_deducciones').id, 'condition_select': 'none'}
+        entrada = "inputs['CO_LIBRANZAS'].amount"
+        casos = {
+            'X_LIB_PCT': {'amount_select': 'percentage', 'amount_percentage': -100.0, 'amount_percentage_base': entrada},
+            'X_LIB_CANT': {'amount_select': 'fix', 'amount_fix': -1.0, 'quantity': entrada},
+            'X_LIB_RANGO': {'condition_select': 'range', 'condition_range': entrada, 'condition_range_min': 1.0, 'condition_range_max': 1000000000.0, 'amount_select': 'fix', 'amount_fix': -1.0},
+            'X_LIB_NADA': {'amount_select': 'fix', 'amount_fix': -1.0}}
+        reglas = {codigo: self.env['hr.salary.rule'].create(dict(base, name=codigo, code=codigo, **extra)) for codigo, extra in casos.items()}
+        self.assertEqual({codigo: regla._ne_alguna_lee_la_novedad('CO_LIBRANZAS') for codigo, regla in reglas.items()},
+                         {'X_LIB_PCT': True, 'X_LIB_CANT': True, 'X_LIB_RANGO': True, 'X_LIB_NADA': False})
+        slip = self._payslip('ReglaPorcentaje')
+        slip.write({'input_line_ids': [(0, 0, {'input_type_id': self.env.ref('l10n_co_nomina_electronica.input_co_libranzas').id, 'amount': 200000.0})]})
+        slip.compute_sheet()          # no se detiene: la novedad sí se descuenta
+        self.assertAlmostEqual(self._linea(slip, 'X_LIB_PCT').total, -200000.0, delta=0.01)
+
+    def _tipo_libranzas_ofrecido(self):
+        """La novedad «Libranzas» como puede estar en una base anterior a .343: activa y elegible en asignaciones salariales."""
+        tipo = self.env.ref('l10n_co_nomina_electronica.input_co_libranzas')
+        tipo.write({'active': True, 'available_in_attachments': True})
+        return tipo
+
+    def _migrar_343(self):
+        ruta = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'migrations', '18.0.3.0.343', 'post-migrate.py')
+        spec = importlib.util.spec_from_file_location('postmigrate_343', ruta)
+        modulo = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(modulo)
+        modulo.migrate(self.env.cr, '18.0.3.0.342')
+        self.env.invalidate_all()
+
+    def test_la_migracion_archiva_la_novedad_libranzas_sin_asignacion_en_curso(self):
+        """H-F5-11: las asignaciones cerradas o canceladas no impiden archivar."""
+        tipo = self._tipo_libranzas_ofrecido()
+        slip = self._payslip('AsignacionTerminada')
+        for estado in ('close', 'cancel'):
+            self._asignacion(slip, tipo, 200000.0, self.entidad).write({'state': estado})
+        self._migrar_343()
+        self.assertFalse(tipo.active)
+
+    def test_con_una_asignacion_en_curso_la_migracion_no_archiva_y_el_recibo_pide_cerrarla(self):
+        """H-F5-11: el nativo no deja archivar un tipo con una asignación en curso (la actualización fallaría) y, mientras siga en curso, la novedad vuelve a cada recibo."""
+        tipo = self._tipo_libranzas_ofrecido()
+        base = self._payslip('AsignacionEnCurso')
+        asignacion = self._asignacion(base, tipo, 200000.0, self.entidad)
+        with self.assertLogs('postmigrate_343', 'WARNING') as avisos:
+            self._migrar_343()
+        self.assertTrue(tipo.active)
+        self.assertIn('tiene 1 ajuste(s) salarial(es) en curso', avisos.output[0])
+
+        def recibo(desde, hasta):
+            return self.env['hr.payslip'].create({
+                'name': 'Nómina %s' % desde, 'employee_id': base.employee_id.id, 'contract_id': base.contract_id.id, 'company_id': self.company.id,
+                'struct_id': self.structure.id, 'date_from': desde, 'date_to': hasta})
+
+        def novedad(slip):
+            return slip.input_line_ids.filtered(lambda e: e.input_type_id == tipo)
+
+        octubre = recibo('2026-10-01', '2026-10-31')
+        self.assertAlmostEqual(novedad(octubre).amount, 200000.0)
+        with self.assertRaisesRegex(UserError, 'ciérrela también'):
+            octubre.compute_sheet()
+        novedad(octubre).unlink()          # quitarla del recibo no basta: el siguiente la trae de nuevo
+        self.assertAlmostEqual(novedad(recibo('2026-11-01', '2026-11-30')).amount, 200000.0)
+        asignacion.write({'state': 'close'})
+        self.assertFalse(novedad(recibo('2026-12-01', '2026-12-31')))
+        self._migrar_343()
+        self.assertFalse(tipo.active)
 
     def test_libranza_sin_embargo_calcula_la_nomina(self):
         slip = self._payslip('SoloLibranza')

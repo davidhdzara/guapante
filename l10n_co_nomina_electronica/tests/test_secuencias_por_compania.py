@@ -2,7 +2,7 @@
 """M1 (doc 51): cada compania colombiana lleva sus propias secuencias de nomina electronica
 (consecutivo NE, temporal PRE-NOM, ajuste NA); una compania de otro pais no recibe ninguna.
 La migracion conserva el siguiente numero (nunca reinicia ni salta).
-Valores a mano: prefijo NE y relleno de 10 digitos -> el primer numero es 'NE0000000001'."""
+Valores a mano: prefijo NE y sin ceros de relleno (Q-114) -> el primer numero es 'NE1'."""
 
 import importlib.util
 import os
@@ -67,11 +67,11 @@ class TestSecuenciasPorCompania(TransactionCase):
         for company in (self.a, self.b):
             self.assertEqual(company.l10n_co_ne_sequence_id.company_id, company)
             self.assertEqual(company.l10n_co_ne_pre_sequence_id.company_id, company)
-            self.assertEqual(company.l10n_co_ne_sequence_id.next_by_id(), 'NE0000000001')
+            self.assertEqual(company.l10n_co_ne_sequence_id.next_by_id(), 'NE1')
         self.assertNotEqual(self.a.l10n_co_ne_sequence_id, self.b.l10n_co_ne_sequence_id)
         # la de A ya gasto un numero y la de B sigue en 2 al pedir el siguiente de cada una
-        self.assertEqual(self.a.l10n_co_ne_sequence_id.next_by_id(), 'NE0000000002')
-        self.assertEqual(self.b.l10n_co_ne_sequence_id.next_by_id(), 'NE0000000002')
+        self.assertEqual(self.a.l10n_co_ne_sequence_id.next_by_id(), 'NE2')
+        self.assertEqual(self.b.l10n_co_ne_sequence_id.next_by_id(), 'NE2')
 
     def test_la_compania_mexicana_no_recibe_secuencias(self):
         self.assertFalse(self.m.l10n_co_ne_sequence_id)
@@ -85,7 +85,7 @@ class TestSecuenciasPorCompania(TransactionCase):
         self.plantilla_ne.number_next = 82
         migracion.separar_secuencias(self.env, self.a)
         self.assertEqual(self.a.l10n_co_ne_sequence_id.company_id, self.a)
-        self.assertEqual(self.a.l10n_co_ne_sequence_id.next_by_id(), 'NE0000000082')
+        self.assertEqual(self.a.l10n_co_ne_sequence_id.next_by_id(), 'NE82')
 
     def test_migracion_dos_companias_una_con_historial(self):
         """A usado hasta 41 y el compartido en 82 (numeros quemados): A sigue en 82; B, sin
@@ -97,8 +97,8 @@ class TestSecuenciasPorCompania(TransactionCase):
         self._con_consecutivo(self.a, 41)
         self.plantilla_ne.number_next = 82
         migracion.separar_secuencias(self.env, self.a | self.b)
-        self.assertEqual(self.a.l10n_co_ne_sequence_id.next_by_id(), 'NE0000000082')
-        self.assertEqual(self.b.l10n_co_ne_sequence_id.next_by_id(), 'NE0000000001')
+        self.assertEqual(self.a.l10n_co_ne_sequence_id.next_by_id(), 'NE82')
+        self.assertEqual(self.b.l10n_co_ne_sequence_id.next_by_id(), 'NE1')
 
     def test_migracion_dos_companias_con_historial_cada_una_sigue_la_suya(self):
         migracion = _migracion()
@@ -108,8 +108,8 @@ class TestSecuenciasPorCompania(TransactionCase):
         self._con_consecutivo(self.b, 10)
         self.plantilla_ne.number_next = 82
         migracion.separar_secuencias(self.env, self.a | self.b)
-        self.assertEqual(self.a.l10n_co_ne_sequence_id.next_by_id(), 'NE0000000042')
-        self.assertEqual(self.b.l10n_co_ne_sequence_id.next_by_id(), 'NE0000000011')
+        self.assertEqual(self.a.l10n_co_ne_sequence_id.next_by_id(), 'NE42')
+        self.assertEqual(self.b.l10n_co_ne_sequence_id.next_by_id(), 'NE11')
 
     def test_migracion_es_idempotente(self):
         migracion = _migracion()
@@ -122,7 +122,7 @@ class TestSecuenciasPorCompania(TransactionCase):
             ('company_id', '=', self.a.id), ('code', '=', 'l10n_co_nomina.ajuste')])
         self.assertEqual(len(propia), 1)
         self.assertEqual(propia.prefix, 'NA')
-        self.assertEqual(propia.next_by_id(), 'NA0000000001')
+        self.assertEqual(propia.next_by_id(), 'NA1')
 
     def _con_envio(self, slip, operacion):
         self.env['l10n.co.ne.exchange'].create_exchange(
@@ -141,8 +141,8 @@ class TestSecuenciasPorCompania(TransactionCase):
         self._con_envio(por_tipo, 'get_status_zip')
         self.plantilla_ne.number_next = 1
         migracion.separar_secuencias(self.env, self.a | self.b)
-        self.assertEqual(self.a.l10n_co_ne_sequence_id.next_by_id(), 'NE0000000001')
-        self.assertEqual(self.b.l10n_co_ne_sequence_id.next_by_id(), 'NE0000000001')
+        self.assertEqual(self.a.l10n_co_ne_sequence_id.next_by_id(), 'NE1')
+        self.assertEqual(self.b.l10n_co_ne_sequence_id.next_by_id(), 'NE1')
 
     def test_el_historial_real_si_cuenta_aunque_haya_tambien_historial_de_habilitacion(self):
         migracion = _migracion()
@@ -154,5 +154,5 @@ class TestSecuenciasPorCompania(TransactionCase):
         self._con_envio(real, 'send_sync')
         self.plantilla_ne.number_next = 1
         migracion.separar_secuencias(self.env, self.a | self.b)
-        self.assertEqual(self.a.l10n_co_ne_sequence_id.next_by_id(), 'NE0000000013')   # max real + 1
-        self.assertEqual(self.b.l10n_co_ne_sequence_id.next_by_id(), 'NE0000000001')
+        self.assertEqual(self.a.l10n_co_ne_sequence_id.next_by_id(), 'NE13')   # max real + 1
+        self.assertEqual(self.b.l10n_co_ne_sequence_id.next_by_id(), 'NE1')

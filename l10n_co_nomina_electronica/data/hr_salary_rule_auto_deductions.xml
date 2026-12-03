@@ -18,6 +18,7 @@
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">119</field>
             <field name="category_id" ref="hr_salary_rule_category_deducciones"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -46,22 +47,20 @@ result = -payslip._ne_libranzas_calcular(_neto_ley, _embargo)
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">121</field>
             <field name="category_id" ref="hr_salary_rule_category_deducciones"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
             <field name="condition_select">python</field>
             <field name="condition_python">
-# Automatico desde contrato, o manual desde input
-_from_contract = contract.l10n_co_ne_sindicato or 0
-_from_input = inputs.get('CO_SINDICATO') and inputs['CO_SINDICATO'].amount or 0
-result = _from_contract > 0 or _from_input > 0
+# CC-01: la novedad manda en su recibo; el valor mensual del contrato se reparte y el cierre completa el mes
+_valor = payslip._ne_descuento_del_contrato('CO_SINDICATO', inputs.get('CO_SINDICATO') and inputs['CO_SINDICATO'].amount or 0)
+result = _valor &gt; 0
             </field>
             <field name="amount_select">code</field>
             <field name="amount_python_compute">
-# Input manual tiene prioridad sobre contrato (permite ajuste puntual)
-_from_contract = contract.l10n_co_ne_sindicato or 0
-_from_input = inputs.get('CO_SINDICATO') and inputs['CO_SINDICATO'].amount or 0
-result = -abs(_from_input if _from_input > 0 else _from_contract)
+_valor = payslip._ne_descuento_del_contrato('CO_SINDICATO', inputs.get('CO_SINDICATO') and inputs['CO_SINDICATO'].amount or 0)
+result = -abs(_valor)
             </field>
             <field name="appears_on_payslip" eval="True"/>
             <field name="l10n_co_ne_dian_concept">Sindicato</field>
@@ -76,22 +75,20 @@ result = -abs(_from_input if _from_input > 0 else _from_contract)
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">122</field>
             <field name="category_id" ref="hr_salary_rule_category_deducciones"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
             <field name="condition_select">python</field>
             <field name="condition_python">
-# Automatico desde contrato, o manual desde input
-_from_contract = contract.l10n_co_ne_afc or 0
-_from_input = inputs.get('CO_AFC') and inputs['CO_AFC'].amount or 0
-result = _from_contract > 0 or _from_input > 0
+# CC-01: la novedad manda en su recibo; el valor mensual del contrato se reparte y el cierre completa el mes
+_valor = payslip._ne_descuento_del_contrato('CO_AFC', inputs.get('CO_AFC') and inputs['CO_AFC'].amount or 0)
+result = _valor &gt; 0
             </field>
             <field name="amount_select">code</field>
             <field name="amount_python_compute">
-# Input manual tiene prioridad sobre contrato (permite ajuste puntual)
-_from_contract = contract.l10n_co_ne_afc or 0
-_from_input = inputs.get('CO_AFC') and inputs['CO_AFC'].amount or 0
-result = -abs(_from_input if _from_input > 0 else _from_contract)
+_valor = payslip._ne_descuento_del_contrato('CO_AFC', inputs.get('CO_AFC') and inputs['CO_AFC'].amount or 0)
+result = -abs(_valor)
             </field>
             <field name="appears_on_payslip" eval="True"/>
             <field name="l10n_co_ne_dian_concept">AFC</field>
@@ -106,22 +103,20 @@ result = -abs(_from_input if _from_input > 0 else _from_contract)
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">123</field>
             <field name="category_id" ref="hr_salary_rule_category_deducciones"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
             <field name="condition_select">python</field>
             <field name="condition_python">
-# Automatico desde contrato, o manual desde input
-_from_contract = contract.l10n_co_ne_pension_voluntaria or 0
-_from_input = inputs.get('CO_PENSION_VOL') and inputs['CO_PENSION_VOL'].amount or 0
-result = _from_contract > 0 or _from_input > 0
+# CC-01: la novedad manda en su recibo; el valor mensual del contrato se reparte y el cierre completa el mes
+_valor = payslip._ne_descuento_del_contrato('CO_PENSION_VOL', inputs.get('CO_PENSION_VOL') and inputs['CO_PENSION_VOL'].amount or 0)
+result = _valor &gt; 0
             </field>
             <field name="amount_select">code</field>
             <field name="amount_python_compute">
-# Input manual tiene prioridad sobre contrato (permite ajuste puntual)
-_from_contract = contract.l10n_co_ne_pension_voluntaria or 0
-_from_input = inputs.get('CO_PENSION_VOL') and inputs['CO_PENSION_VOL'].amount or 0
-result = -abs(_from_input if _from_input > 0 else _from_contract)
+_valor = payslip._ne_descuento_del_contrato('CO_PENSION_VOL', inputs.get('CO_PENSION_VOL') and inputs['CO_PENSION_VOL'].amount or 0)
+result = -abs(_valor)
             </field>
             <field name="appears_on_payslip" eval="True"/>
             <field name="l10n_co_ne_dian_concept">PensionVoluntaria</field>
@@ -136,22 +131,20 @@ result = -abs(_from_input if _from_input > 0 else _from_contract)
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">124</field>
             <field name="category_id" ref="hr_salary_rule_category_deducciones"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
             <field name="condition_select">python</field>
             <field name="condition_python">
-# Automatico desde contrato, o manual desde input
-_from_contract = contract.l10n_co_ne_cooperativa or 0
-_from_input = inputs.get('CO_COOPERATIVA') and inputs['CO_COOPERATIVA'].amount or 0
-result = _from_contract > 0 or _from_input > 0
+# CC-01: la novedad manda en su recibo; el valor mensual del contrato se reparte y el cierre completa el mes
+_valor = payslip._ne_descuento_del_contrato('CO_COOPERATIVA', inputs.get('CO_COOPERATIVA') and inputs['CO_COOPERATIVA'].amount or 0)
+result = _valor &gt; 0
             </field>
             <field name="amount_select">code</field>
             <field name="amount_python_compute">
-# Input manual tiene prioridad sobre contrato (permite ajuste puntual)
-_from_contract = contract.l10n_co_ne_cooperativa or 0
-_from_input = inputs.get('CO_COOPERATIVA') and inputs['CO_COOPERATIVA'].amount or 0
-result = -abs(_from_input if _from_input > 0 else _from_contract)
+_valor = payslip._ne_descuento_del_contrato('CO_COOPERATIVA', inputs.get('CO_COOPERATIVA') and inputs['CO_COOPERATIVA'].amount or 0)
+result = -abs(_valor)
             </field>
             <field name="appears_on_payslip" eval="True"/>
             <field name="l10n_co_ne_dian_concept">Cooperativa</field>
@@ -166,22 +159,20 @@ result = -abs(_from_input if _from_input > 0 else _from_contract)
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">126</field>
             <field name="category_id" ref="hr_salary_rule_category_deducciones"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
             <field name="condition_select">python</field>
             <field name="condition_python">
-# Automatico desde contrato, o manual desde input
-_from_contract = contract.l10n_co_ne_plan_complementario or 0
-_from_input = inputs.get('CO_PLAN_COMP') and inputs['CO_PLAN_COMP'].amount or 0
-result = _from_contract > 0 or _from_input > 0
+# CC-01: la novedad manda en su recibo; el valor mensual del contrato se reparte y el cierre completa el mes
+_valor = payslip._ne_descuento_del_contrato('CO_PLAN_COMP', inputs.get('CO_PLAN_COMP') and inputs['CO_PLAN_COMP'].amount or 0)
+result = _valor &gt; 0
             </field>
             <field name="amount_select">code</field>
             <field name="amount_python_compute">
-# Input manual tiene prioridad sobre contrato (permite ajuste puntual)
-_from_contract = contract.l10n_co_ne_plan_complementario or 0
-_from_input = inputs.get('CO_PLAN_COMP') and inputs['CO_PLAN_COMP'].amount or 0
-result = -abs(_from_input if _from_input > 0 else _from_contract)
+_valor = payslip._ne_descuento_del_contrato('CO_PLAN_COMP', inputs.get('CO_PLAN_COMP') and inputs['CO_PLAN_COMP'].amount or 0)
+result = -abs(_valor)
             </field>
             <field name="appears_on_payslip" eval="True"/>
             <field name="l10n_co_ne_dian_concept">PlanComplementarios</field>
@@ -196,22 +187,20 @@ result = -abs(_from_input if _from_input > 0 else _from_contract)
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">127</field>
             <field name="category_id" ref="hr_salary_rule_category_deducciones"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
             <field name="condition_select">python</field>
             <field name="condition_python">
-# Automatico desde contrato, o manual desde input
-_from_contract = contract.l10n_co_ne_educacion or 0
-_from_input = inputs.get('CO_EDUCACION') and inputs['CO_EDUCACION'].amount or 0
-result = _from_contract > 0 or _from_input > 0
+# CC-01: la novedad manda en su recibo; el valor mensual del contrato se reparte y el cierre completa el mes
+_valor = payslip._ne_descuento_del_contrato('CO_EDUCACION', inputs.get('CO_EDUCACION') and inputs['CO_EDUCACION'].amount or 0)
+result = _valor &gt; 0
             </field>
             <field name="amount_select">code</field>
             <field name="amount_python_compute">
-# Input manual tiene prioridad sobre contrato (permite ajuste puntual)
-_from_contract = contract.l10n_co_ne_educacion or 0
-_from_input = inputs.get('CO_EDUCACION') and inputs['CO_EDUCACION'].amount or 0
-result = -abs(_from_input if _from_input > 0 else _from_contract)
+_valor = payslip._ne_descuento_del_contrato('CO_EDUCACION', inputs.get('CO_EDUCACION') and inputs['CO_EDUCACION'].amount or 0)
+result = -abs(_valor)
             </field>
             <field name="appears_on_payslip" eval="True"/>
             <field name="l10n_co_ne_dian_concept">Educacion</field>

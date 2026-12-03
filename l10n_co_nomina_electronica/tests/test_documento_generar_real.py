@@ -17,10 +17,13 @@ from unittest.mock import patch
 
 from lxml import etree
 
+from odoo import Command
+from odoo.exceptions import UserError
 from odoo.tests.common import TransactionCase, tagged
 
 from odoo.addons.l10n_co_nomina_electronica.services import xml_signer
 from .common_dane import ciudad_con_dane
+from .common_documento import numerar_como_produccion
 
 _logger = logging.getLogger(__name__)
 CAJA = Path(__file__).resolve().parent.parent / 'DIAN' / 'Caja-de-Herramientas-Nomina-Electronica-V1-0'
@@ -79,6 +82,7 @@ class TestDocumentoGenerarReal(TransactionCase):
 
     def setUp(self):
         super().setUp()
+        numerar_como_produccion(self)          # Q-114
         for objetivo, atributo, valor in (
                 (type(self.company), '_get_ne_certificate', lambda s: SimpleNamespace(date_end=False)),
                 (xml_signer, 'load_from_certificate', lambda cert: (None, b'', b'', None, None)),
@@ -103,6 +107,103 @@ class TestDocumentoGenerarReal(TransactionCase):
                 etree.SubElement(etree.SubElement(ext, '{%s}ExtensionContent' % NS_EXT), '{urn:relleno}Firma')
         valido = esquema.validate(etree.ElementTree(raiz))
         return valido, [e.message[:200] for e in esquema.error_log]
+
+    def test_sin_calle_de_la_compania_el_documento_queda_bloqueado_con_el_motivo_y_no_toma_numero(self):
+        """.339 (NIE038): la corrida en seco lo detiene antes de tomar el consecutivo, con un mensaje que dice qué completar."""
+        self.company.partner_id.street = False
+        doc = self.env['l10n.co.ne.documento']._ne_preparar(self.recibos)['documentos']
+        self.assertIn('NIE038', ' '.join(a['message'] for a in (doc.alertas or []) if a['level'] == 'danger'))
+        with self.assertRaisesRegex(UserError, 'NIE038'):
+            doc.action_generar_xml()
+        self.assertFalse(doc.consecutive)
+
+    # ── Q-78: las cesantías anuales van en el documento de diciembre con las dos fuentes de fecha de pago ──
+    def _cesantias_en_diciembre(self, fuente):
+        self.company.l10n_co_ne_fuente_fecha_pago = fuente
+        self.empleado.l10n_co_fondo_cesantias_id = self.env['res.partner'].create({'name': 'Fondo XML', 'l10n_co_entity_type': 'cesantias'})
+        recibo = self.env['hr.payslip'].create({          # año ya cerrado: el documento de un mes futuro tiene otras alertas
+            'name': 'Cesantías 2025', 'employee_id': self.empleado.id, 'contract_id': self.contrato.id, 'company_id': self.company.id,
+            'struct_id': self.env.ref('l10n_co_nomina_electronica.hr_payroll_structure_co_cesantias').id, 'date_from': date(2025, 1, 1), 'date_to': date(2025, 12, 31)})
+        recibo.compute_sheet()
+        recibo.write({'state': 'done'})
+        documento = self._documento_de(recibo)
+        self.assertEqual(documento.period, date(2025, 12, 1))
+        raiz = etree.fromstring(self._xml_valido(documento))
+        ces = sum(recibo.line_ids.filtered(lambda l: l.code == 'CO_CES_VALOR').mapped('total'))
+        intereses = sum(recibo.line_ids.filtered(lambda l: l.code == 'CO_CES_INT').mapped('total'))
+        nodo = raiz.find('.//{*}Devengados/{*}Cesantias')
+        self.assertEqual((nodo.get('Pago'), nodo.get('Porcentaje'), nodo.get('PagoIntereses')), ('%.2f' % ces, '12.00', '%.2f' % intereses))
+        self.assertEqual([f.text for f in raiz.findall('.//{*}FechaPago')], ['2025-12-31'])
+        self.assertAlmostEqual(float(raiz.findtext('.//{*}ComprobanteTotal')), ces + intereses, delta=0.01)
+
+    def test_la_liquidacion_que_paga_cesantias_anteriores_no_las_reporta_otra_vez(self):
+        """Q-134: la línea que paga lo no consignado de 2025 va al neto del recibo, no al XML de marzo, y la conciliación la descuenta."""
+        self.empleado.l10n_co_fondo_cesantias_id = self.env['res.partner'].create({'name': 'Fondo XML', 'l10n_co_entity_type': 'cesantias'})
+        valores = {'employee_id': self.empleado.id, 'contract_id': self.contrato.id, 'company_id': self.company.id}
+        anual = self.env['hr.payslip'].create(dict(valores, name='Cesantías 2025', date_from=date(2025, 1, 1), date_to=date(2025, 12, 31),
+                                                   struct_id=self.env.ref('l10n_co_nomina_electronica.hr_payroll_structure_co_cesantias').id))
+        anual.compute_sheet()
+        anual.write({'state': 'done'})
+        liquidacion = self.env['hr.payslip'].create(dict(valores, name='Liquidación marzo', date_from=self.contrato.date_start, date_to=date(2026, 3, 31), l10n_co_ne_liq_pagar_ces=True,
+                                                         struct_id=self.env.ref('l10n_co_nomina_electronica.hr_payroll_structure_co_liquidacion').id))
+        liquidacion.compute_sheet()
+        pagado = sum(liquidacion.line_ids.filtered(lambda l: l.code == 'CO_LIQ_CES_ANT').mapped('total'))
+        self.assertGreater(pagado, 0.0)
+        liquidacion.write({'state': 'paid', 'paid_date': date(2026, 3, 31)})
+        documento = self._documento_de(self.recibos | liquidacion)
+        self.assertFalse(documento._ne_conciliar_comprobantes())
+        raiz = etree.fromstring(self._xml_valido(documento))
+        netos = sum(r._ne_desglose()['neto'] for r in self.recibos | liquidacion)
+        self.assertAlmostEqual(float(raiz.findtext('.//{*}ComprobanteTotal')), netos - pagado, delta=1.0)
+
+    def test_las_cesantias_anuales_van_en_diciembre_con_la_fecha_del_recibo(self):
+        self._cesantias_en_diciembre('recibo')
+
+    def test_las_cesantias_anuales_van_en_diciembre_con_la_fecha_de_contabilidad(self):
+        self._cesantias_en_diciembre('contabilidad')
+
+    # ── Mes sin sueldo (.339): «Devengados/Basico» es obligatorio ──
+    def _basico_del_xml(self, xml_bytes):
+        basico = etree.fromstring(xml_bytes).find('.//{*}Devengados/{*}Basico')
+        return basico.get('DiasTrabajados'), basico.get('SueldoTrabajado')
+
+    def test_un_mes_solo_con_prima_lleva_basico_en_cero_y_es_valido_en_la_nomina_y_en_la_nota(self):
+        """Sin ningún recibo con días de sueldo, ``Basico`` va con 0 días y 0.00 (válido contra los dos XSD; NO VERIFICADO ante la DIAN, anexo NIE069/070). Antes: ``ValueError`` «Falta 'DiasTrabajados'»."""
+        prima = self.env['hr.payslip'].create({
+            'name': 'Prima junio', 'employee_id': self.empleado.id, 'contract_id': self.contrato.id, 'company_id': self.company.id,
+            'struct_id': self.env.ref('l10n_co_nomina_electronica.hr_payroll_structure_co_prima').id, 'date_from': date(2026, 1, 1), 'date_to': date(2026, 6, 30)})
+        prima.compute_sheet()
+        prima.write({'state': 'paid', 'paid_date': date(2026, 6, 30)})
+        documento = self.env['l10n.co.ne.documento']._ne_preparar(prima)['documentos']
+        self.assertEqual(documento.payslip_ids, prima)
+        self.assertFalse([a['message'] for a in (documento.alertas or []) if a['level'] == 'danger'])
+        documento.action_generar_xml()
+        xml_bytes = base64.b64decode(documento.xml_attachment_id.datas)
+        valido, errores = self._validar_xsd(xml_bytes)
+        self.assertTrue(valido, 'XML de un mes solo con prima invalido contra el XSD de nomina: %s' % errores)
+        self.assertEqual(self._basico_del_xml(xml_bytes), ('0', '0.00'))
+        # Nota «Reemplazar»: el mismo Basico contra el XSD de ajuste
+        self.company.l10n_co_ne_adjust_prefix = 'NA'
+        secuencias = self.env['ir.sequence'].search([('code', '=', 'l10n_co_nomina.ajuste'), ('company_id', '=', self.company.id)])
+        if not secuencias:
+            secuencias = self.env['ir.sequence'].create({'name': 'Secuencia NA real', 'code': 'l10n_co_nomina.ajuste', 'company_id': self.company.id})
+        secuencias.write({'prefix': 'NA', 'padding': 8, 'number_next': 1, 'implementation': 'no_gap'})
+        self.env['l10n.co.ne.documento.intento'].create({
+            'documento_id': documento.id, 'state': 'invoice_accepted', 'identifier': documento.cune, 'numero': documento.consecutive, 'datetime': datetime(2026, 7, 2)})
+        nota = documento.action_crear_ajuste('1')
+        nota.action_generar_xml()
+        xml_nota = base64.b64decode(nota.xml_attachment_id.datas)
+        valido, errores = self._validar_xsd(xml_nota, 'NominaIndividualDeAjusteElectronicaXSDV1.0.6.xsd')
+        self.assertTrue(valido, 'Nota de un mes solo con prima invalida contra el XSD de ajuste: %s' % errores)
+        self.assertEqual(self._basico_del_xml(xml_nota), ('0', '0.00'))
+
+    def test_con_dias_de_sueldo_y_sin_valor_de_basico_hay_un_error_claro_y_no_se_toma_numero(self):
+        self.recibos.line_ids.filtered(lambda l: l.code == 'CO_BASICO').write({'amount': 0.0, 'total': 0.0})
+        documento = self.env['l10n.co.ne.documento']._ne_preparar(self.recibos)['documentos']
+        self.assertIn('NIE069', ' '.join(a['message'] for a in (documento.alertas or []) if a['level'] == 'danger'))
+        with self.assertRaisesRegex(UserError, 'NIE069'):
+            documento.action_generar_xml()
+        self.assertFalse(documento.consecutive)
 
     def test_dos_quincenas_reales_generan_un_documento_valido(self):
         resultado = self.env['l10n.co.ne.documento']._ne_preparar(self.recibos)
@@ -144,14 +245,14 @@ class TestDocumentoGenerarReal(TransactionCase):
 
     # ── todas las listas del XML (.335, clase A) ─────────────────────
     _CONCEPTOS_DE_LINEA = (
-        'HED', 'HEN', 'HRN', 'HEDDF', 'HRDDF', 'HENDF', 'HRNDF', 'BonificacionS', 'BonificacionNS', 'AuxilioS', 'AuxilioNS', 'HuelgaLegal', 'OtroConceptoS', 'OtroConceptoNS',
+        'HED', 'HEN', 'HRN', 'HEDDF', 'HRDDF', 'HENDF', 'HRNDF', 'BonificacionS', 'BonificacionNS', 'AuxilioS', 'AuxilioNS', 'OtroConceptoS', 'OtroConceptoNS',
         'CompensacionO', 'CompensacionE', 'BonoEPCTVS', 'BonoEPCTVNS', 'BonoAlimS', 'BonoAlimNS', 'Comision', 'PagoTercero', 'Anticipo',
         'Sindicato', 'Sancion', 'Libranza', 'PagoTerceroDed', 'AnticipoDed', 'OtraDeduccion')
     _ELEMENTOS_POR_RECIBO = {          # (seccion, ruta): elementos que pone cada recibo
         ('Devengados', 'HEDs/HED'): 1, ('Devengados', 'HENs/HEN'): 1, ('Devengados', 'HRNs/HRN'): 1, ('Devengados', 'HEDDFs/HEDDF'): 1, ('Devengados', 'HRDDFs/HRDDF'): 1,
         ('Devengados', 'HENDFs/HENDF'): 1, ('Devengados', 'HRNDFs/HRNDF'): 1, ('Devengados', 'Vacaciones/VacacionesComunes'): 1, ('Devengados', 'Vacaciones/VacacionesCompensadas'): 1,
         ('Devengados', 'Incapacidades/Incapacidad'): 1, ('Devengados', 'Licencias/LicenciaMP'): 1, ('Devengados', 'Licencias/LicenciaR'): 1, ('Devengados', 'Licencias/LicenciaNR'): 1,
-        ('Devengados', 'Bonificaciones/Bonificacion'): 1, ('Devengados', 'Auxilios/Auxilio'): 1, ('Devengados', 'HuelgasLegales/HuelgaLegal'): 1,
+        ('Devengados', 'Bonificaciones/Bonificacion'): 1, ('Devengados', 'Auxilios/Auxilio'): 1,
         ('Devengados', 'OtrosConceptos/OtroConcepto'): 2, ('Devengados', 'Compensaciones/Compensacion'): 1, ('Devengados', 'BonoEPCTVs/BonoEPCTV'): 1,
         ('Devengados', 'Comisiones/Comision'): 1, ('Devengados', 'PagosTerceros/PagoTercero'): 1, ('Devengados', 'Anticipos/Anticipo'): 1,
         ('Deducciones', 'Sindicatos/Sindicato'): 1, ('Deducciones', 'Sanciones/Sancion'): 1, ('Deducciones', 'Libranzas/Libranza'): 1,
@@ -187,6 +288,36 @@ class TestDocumentoGenerarReal(TransactionCase):
                 self.env['hr.payslip.line'].create({
                     'slip_id': recibo.id, 'salary_rule_id': regla.id, 'code': regla.code, 'name': regla.name, 'contract_id': recibo.contract_id.id,
                     'employee_id': recibo.employee_id.id, 'sequence': regla.sequence, 'quantity': 1.0, 'rate': 100.0, 'amount': valor, 'total': valor})
+
+    def test_la_huelga_legal_con_valor_detiene_el_xml_y_en_cero_no_se_informa(self):
+        """Q-30 (Anexo Técnico V1.0, NIE143 a NIE145): el nodo de la huelga no tiene valor; los días saldrán de las ausencias (Q-102)."""
+        recibo = self._recibos_de_un_empleado_nuevo(((1, 31),))
+        self._agregar_una_linea_por_concepto(recibo, ('HuelgaLegal',))
+        huelga = recibo.line_ids.filtered(lambda l: l.salary_rule_id.l10n_co_ne_dian_concept == 'HuelgaLegal')
+        huelga.write({'quantity': 3.0, 'amount': 50000.0, 'total': 150000.0})
+        with self.assertRaisesRegex(UserError, 'T_LISTA_HUELGALEGAL'):
+            recibo._collect_payslip_data()
+        huelga.write({'amount': 0.0, 'total': 0.0})
+        self.assertNotIn('HuelgasLegales', recibo._collect_payslip_data()['devengados'])
+        raiz = etree.fromstring(self._xml_valido(self._documento_de(recibo)))
+        self.assertFalse(list(raiz.iter('{*}HuelgaLegal')))
+
+    def test_el_reintegro_va_en_el_xml_valido_y_suma_en_los_totales(self):
+        recibo = self._recibos_de_un_empleado_nuevo(((1, 31),))
+        antes = recibo._collect_payslip_data()
+        recibo.write({'state': 'verify'})
+        recibo.input_line_ids = [Command.create({'input_type_id': self.env.ref('l10n_co_nomina_electronica.%s' % nombre).id, 'amount': valor})
+                                 for nombre, valor in (('input_co_reintegro_dev', 120000.0), ('input_co_reintegro_ded', 45000.0))]
+        recibo.compute_sheet()
+        recibo.write({'state': 'paid', 'paid_date': date(2026, 3, 31)})
+        despues = recibo._collect_payslip_data()
+        self.assertAlmostEqual(despues['devengados_total'] - antes['devengados_total'], 120000.0, delta=0.01)
+        self.assertAlmostEqual(despues['deducciones_total'] - antes['deducciones_total'], 45000.0, delta=0.01)
+        raiz = etree.fromstring(self._xml_valido(self._documento_de(recibo)))
+        self.assertEqual({etree.QName(nodo.getparent()).localname: nodo.text for nodo in raiz.iter('{*}Reintegro')}, {'Devengados': '120000.00', 'Deducciones': '45000.00'})
+        totales = [Decimal(next(raiz.iter('{*}%s' % nombre)).text) for nombre in ('DevengadosTotal', 'DeduccionesTotal', 'ComprobanteTotal')]
+        devengados, deducciones = (Decimal('%.2f' % despues[clave]) for clave in ('devengados_total', 'deducciones_total'))
+        self.assertEqual(totales, [devengados, deducciones, devengados - deducciones])
 
     def _con_ausencias(self, recibos):
         """Incapacidades, vacaciones y licencias salen de las Ausencias; aqui se agregan a los datos del recibo con la forma que arma el constructor (pago 0: no cambian los totales)."""
@@ -254,6 +385,7 @@ class TestDocumentoGenerarReal(TransactionCase):
 
     def _xml_valido(self, documento, archivo='NominaIndividualElectronicaXSDV1.0.6.xsd'):
         documento.action_generar_xml()
+        documento._ne_exigir_pagos_vigentes(contra_el_xml=True)          # .341: con datos y redondeos reales, lo recién generado no se detiene al enviar
         xml_bytes = base64.b64decode(documento.xml_attachment_id.datas)
         valido, errores = self._validar_xsd(xml_bytes, archivo)
         self.assertTrue(valido, 'XML invalido contra %s: %s' % (archivo, errores))
@@ -325,6 +457,22 @@ class TestDocumentoGenerarReal(TransactionCase):
         for seccion, esperado in (('Devengados', ['Basico']), ('Deducciones', ['Salud', 'FondoPension'])):
             self.assertEqual([etree.QName(n).localname for n in raiz.find('{*}%s' % seccion)], esperado, seccion)
 
+    def test_pensionado_y_cesantias_sin_intereses_llevan_los_obligatorios_en_cero(self):
+        """Q-81 (Anexo V1.0 y XSD 1.0.6): ``FondoPension`` y ``PagoIntereses`` son obligatorios y se escriben aunque valgan cero. Que la DIAN acepte esos ceros NO está verificado."""
+        recibo = self._recibos_de_un_empleado_nuevo(((1, 31),))
+        recibo.write({'state': 'verify'})
+        recibo.employee_id.l10n_co_ne_worker_subtype = '01'          # pensionado por vejez activo
+        recibo.contract_id.l10n_co_pila_subtipo_cotizante = '01'
+        recibo.contract_id.date_start = date(1990, 5, 2)          # Q-78: la novedad «Cesantías» solo queda para el contrato anterior a la Ley 50 (régimen tradicional)
+        recibo.input_line_ids = [Command.create({'input_type_id': self.env.ref('l10n_co_nomina_electronica.input_co_cesantias').id, 'amount': 800000.0})]
+        recibo.compute_sheet()
+        recibo.write({'state': 'paid', 'paid_date': date(2026, 3, 31)})
+        self.assertFalse(recibo.line_ids.filtered(lambda l: l.code == 'CO_PENSION_EMP'), 'Premisa: el pensionado no cotiza pensión')
+        raiz = etree.fromstring(self._xml_valido(self._documento_de(recibo)))
+        self.assertEqual(dict(raiz.find('.//{*}Deducciones/{*}FondoPension').attrib), {'Porcentaje': '0.00', 'Deduccion': '0.00'})
+        self.assertEqual(dict(raiz.find('.//{*}Devengados/{*}Cesantias').attrib), {'Pago': '800000.00', 'Porcentaje': '0.00', 'PagoIntereses': '0.00'})
+        self.assertGreater(Decimal(raiz.find('.//{*}Deducciones/{*}Salud').get('Deduccion')), 0, 'El pensionado sí paga salud')
+
     def test_el_documento_de_un_aprendiz_es_valido_con_basico_en_cero_y_el_apoyo(self):
         """H-F1-09 (doc 88, D1): el apoyo es el sueldo del contrato. El XML lleva ``Basico`` (obligatorio en el XSD) con los dias y SueldoTrabajado 0.00, y ``ApoyoSost`` con el valor; antes, con sueldo 0 y
         la novedad, salia sin ``Basico`` y no se podia generar. Practica y lectiva. La regla de negocio de la DIAN para SueldoTrabajado 0 NO esta verificada (habilitacion)."""
@@ -360,4 +508,7 @@ class TestDocumentoGenerarReal(TransactionCase):
             self.assertEqual((basico.get('DiasTrabajados'), basico.get('SueldoTrabajado')), ('30', '0.00'), nombre)
             self.assertEqual(Decimal(raiz.find('.//{*}Devengados/{*}ApoyoSost').text), Decimal(str(apoyo)).quantize(Decimal('0.01')), nombre)
             self.assertEqual(Decimal(raiz.find('.//{*}Trabajador').get('Sueldo')), Decimal(str(apoyo)).quantize(Decimal('0.01')), nombre)
+            if cotizante == '19':          # Q-81: a la lectiva no se le descuenta salud ni pensión; los dos nodos son obligatorios y van en cero
+                for nodo in ('Salud', 'FondoPension'):
+                    self.assertEqual(dict(raiz.find('.//{*}Deducciones/{*}%s' % nodo).attrib), {'Porcentaje': '0.00', 'Deduccion': '0.00'}, nodo)
 

@@ -177,7 +177,7 @@ class HrPayslipSend(models.TransientModel):
             nombre = payslip.number or payslip.name
             # 1. Ciclo DIAN por recibo: SOLO compañías en habilitación (producción va por documento). Un recibo que va en un documento mensual se transmite desde él.
             if self.checkbox_send_dian and payslip in habilitacion \
-                    and payslip.l10n_co_ne_state in ('draft', 'generated', 'rejected'):
+                    and payslip.l10n_co_ne_state in ('draft', 'generated', 'rejected', 'demo'):
                 doc = payslip.l10n_co_ne_documento_id
                 if doc and not doc.legacy:
                     avisos.append(_('%(recibo)s: se transmite desde el documento mensual "%(doc)s".',
@@ -196,6 +196,9 @@ class HrPayslipSend(models.TransientModel):
 
         # 2. Comprobante de pago por correo: UN correo por (empleado, fecha de pago), sin depender del estado DIAN.
         if self.checkbox_send_mail:
+            anteriores = self.payslip_ids._ne_anteriores_al_aviso()          # Q-72: la fecha frena el correo automático, no este envío; se dice cuántos son
+            if anteriores:
+                avisos.append(_('%s recibo(s) de este envío son de periodos anteriores a «Avisar al empleado desde»: el comprobante se envía porque usted lo pidió aquí.', len(anteriores)))
             agrupados = self.env['hr.payslip']._ne_comprobantes(self.payslip_ids)
             for recibo, motivo in agrupados['sin_fecha']:
                 problemas.append(_('%(recibo)s: no se envió el comprobante (%(motivo)s)',

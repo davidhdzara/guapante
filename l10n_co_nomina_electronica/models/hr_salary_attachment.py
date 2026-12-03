@@ -16,8 +16,10 @@ sigue viviendo en la regla salarial CO_EMBARGO
 
 from odoo import api, fields, models, _
 from odoo.exceptions import ValidationError
+from odoo.tools import formatLang
 
 _TOPE_CIVIL_CODE = 'L10N_CO_EMBARGO_CIVIL'
+_VARIOS_PAGOS_AL_MES = ('semi-monthly', 'bi-weekly', 'weekly', 'daily')
 L10N_CO_LIBRANZA_CODE = 'L10N_CO_LIBRANZA'
 L10N_CO_EMBARGO_CODES = (
     'L10N_CO_EMBARGO_ALIMENTOS', 'L10N_CO_EMBARGO_COOPERATIVA', 'L10N_CO_EMBARGO_CIVIL')
@@ -84,12 +86,36 @@ class HrSalaryAttachment(models.Model):
     l10n_co_es_libranza = fields.Boolean(compute='_compute_l10n_co_tipo')
     l10n_co_es_embargo = fields.Boolean(compute='_compute_l10n_co_tipo')
 
+    l10n_co_aviso_cuota = fields.Char(
+        string='Aviso de la cuota', compute='_compute_l10n_co_aviso_cuota',
+        help='Solo para la vista: recuerda, sin bloquear, que la cuota de una libranza se descuenta completa en cada pago cuando el contrato paga más de una vez al mes.')
+
+    @api.depends('other_input_type_id.code', 'monthly_amount', 'company_id', 'employee_ids.contract_id.schedule_pay', 'employee_ids.contract_id.structure_type_id.default_schedule_pay')
+    def _compute_l10n_co_aviso_cuota(self):
+        """El importe nativo es «por nómina» (``hr.salary.attachment.monthly_amount``): no se reparte en el mes."""
+        for rec in self:
+            rec.l10n_co_aviso_cuota = False
+            if rec.other_input_type_id.code != L10N_CO_LIBRANZA_CODE or rec.l10n_co_company_country_code != 'CO':
+                continue
+            for empleado in rec.employee_ids:
+                contrato = empleado.sudo().contract_id
+                if contrato and (contrato.schedule_pay or contrato.structure_type_id.default_schedule_pay) in _VARIOS_PAGOS_AL_MES:
+                    rec.l10n_co_aviso_cuota = _(
+                        'A %(empleado)s se le paga más de una vez al mes: la cuota de esta libranza (%(cuota)s) se descuenta completa en cada pago. Si es el valor de todo el mes, escriba la parte de cada pago.',
+                        empleado=empleado.name, cuota=formatLang(self.env, rec.monthly_amount, currency_obj=rec.currency_id))
+                    break
+
     @api.depends('other_input_type_id.code')
     def _compute_l10n_co_tipo(self):
         for rec in self:
             code = rec.other_input_type_id.code
             rec.l10n_co_es_libranza = code == L10N_CO_LIBRANZA_CODE
             rec.l10n_co_es_embargo = code in L10N_CO_EMBARGO_CODES
+
+    def _ne_falta_por_pagar(self):
+        """Lo que falta de una asignación con valor total; sin total (sin fecha de fin), sin límite."""
+        self.ensure_one()
+        return float('inf') if self.no_end_date else max(0.0, self.total_amount - self.paid_amount)
 
     @api.constrains('employee_ids', 'other_input_type_id')
     def _check_l10n_co_libranza_un_empleado(self):
@@ -100,6 +126,9 @@ class HrSalaryAttachment(models.Model):
                     'La libranza "%s" debe tener un solo empleado: el saldo '
                     'pendiente y lo pagado se llevan por empleado.',
                     rec.display_name))
+            if rec.other_input_type_id.code in L10N_CO_EMBARGO_CODES and len(rec.employee_ids) > 1:
+                raise ValidationError(_(
+                    'El embargo «%s» debe tener un solo empleado: lo pagado y lo que falta se llevan por empleado. Use la acción de dividir la asignación.', rec.display_name))
 
     @api.onchange('l10n_co_embargo_porcentaje')
     def _onchange_l10n_co_embargo_porcentaje(self):
@@ -118,7 +147,7 @@ class HrSalaryAttachment(models.Model):
 
     def _l10n_co_compute_embargo_amount(self, salario_neto, smmlv, fecha_nomina,
                                          factor_embargo_civil,
-                                         pct_tope_embargo_alimentos):
+                                         pct_tope_embargo_alimentos, fecha_hasta=None):
         """Calcula el valor del embargo respetando topes legales.
 
         Reemplaza l10n.co.hr.embargo.compute_embargo_amount -- misma firma
@@ -129,9 +158,10 @@ class HrSalaryAttachment(models.Model):
         Args:
             salario_neto: float - Salario neto del empleado (devengados - deducciones SS).
             smmlv: float - Salario minimo mensual legal vigente.
-            fecha_nomina: date - Fecha del periodo de nómina (payslip.date_from)
-                contra la que se valida la vigencia del embargo
-                (date_start/date_end), independientemente de `state`.
+            fecha_nomina: date - Inicio del periodo de nómina (payslip.date_from).
+            fecha_hasta: date - Fin del periodo (Q-109): el embargo aplica si sus fechas
+                (date_start/date_end) se cruzan con el periodo, también si empieza dentro
+                de él (CGP art. 593 num. 9). Sin él, solo se mira ``fecha_nomina``.
             factor_embargo_civil: float - Fracción embargable del excedente
                 sobre el SMMLV para embargos civiles (Art. 155 CST). Viene
                 de hr.rule.parameter (l10n_co_factor_embargo_civil).
@@ -146,7 +176,7 @@ class HrSalaryAttachment(models.Model):
         self.ensure_one()
         if self.state != 'open':
             return 0.0
-        if self.date_start and fecha_nomina < self.date_start:
+        if self.date_start and (fecha_hasta or fecha_nomina) < self.date_start:
             return 0.0
         if self.date_end and fecha_nomina > self.date_end:
             return 0.0

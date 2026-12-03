@@ -75,7 +75,7 @@ class TestPagarNeto(TransactionCase):
             'company_id': cls.company.id, 'l10n_co_ne_payment_method': '10'})
         banco_empleado = cls.env['res.partner.bank'].create({
             'acc_number': '123456789', 'partner_id': cls.empleado.work_contact_id.id, 'allow_out_payment': True})
-        cls.empleado.write({'bank_account_id': banco_empleado.id, 'l10n_co_ne_payment_method': '1'})
+        cls.empleado.write({'bank_account_id': banco_empleado.id, 'l10n_co_ne_payment_method': '47'})
         contrato = cls.env['hr.contract'].create({
             'l10n_co_ne_contract_type': '2', 'l10n_co_pila_tipo_cotizante': '01', 'l10n_co_pila_subtipo_cotizante': '00',
             'name': 'Contrato Pagar Neto', 'employee_id': cls.empleado.id, 'company_id': cls.company.id, 'wage': 3000000,
@@ -166,8 +166,9 @@ class TestPagarNeto(TransactionCase):
         self.assertEqual(netos[0]['partner_id'], self.empleado.work_contact_id.id)   # saldo por empleado
         self.assertAlmostEqual(sum(e['debit'] for e in entradas), sum(e['credit'] for e in entradas), places=2)
 
-    def test_solo_con_la_cuenta_en_co_neto_el_asiento_sale_como_hoy_sin_partner(self):
-        """Compatibilidad (decisión TL: la guarda NO bloquea esta configuración): el neto sale por CO_NETO y sin partner, y «Pagar»
+    def test_solo_con_la_cuenta_en_co_neto_la_linea_lleva_al_empleado_y_pagar_sigue_sin_habilitarse(self):
+        """Compatibilidad (decisión TL: la guarda NO bloquea esta configuración): el neto sale por CO_NETO y, desde Q-45 (ninguna línea
+        sin tercero; el neto es del empleado), con el empleado como tercero. Sin cuenta en ``NET`` no es «la línea del neto» y «Pagar»
         sigue sin habilitarse."""
         self._cuenta_del_neto(self.regla_net, False)
         self._cuenta_del_neto(self.regla_co_neto, self.neto_por_pagar)
@@ -176,7 +177,8 @@ class TestPagarNeto(TransactionCase):
         self._linea(self.regla_co_neto, 1000000.0)
         netos = [e for e in self._entradas() if e['account_id'] == self.neto_por_pagar.id]
         self.assertEqual(len(netos), 1)
-        self.assertFalse(netos[0]['partner_id'])
+        self.assertEqual(netos[0]['partner_id'], self.empleado.work_contact_id.id)
+        self.assertFalse(self.recibo._ne_cuentas_del_neto(), 'Sin cuenta en NET no hay línea del neto identificable')
 
     # ── la guarda (ROJA hasta E-10) ──────────────────────────────────
     def test_la_guarda_da_error_si_la_cuenta_esta_en_net_y_en_la_regla_del_modulo_y_nombra_las_dos(self):

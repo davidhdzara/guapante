@@ -1,6 +1,7 @@
 {
     'name': 'Colombia - Nómina',
-    'version': '18.0.3.0.337',
+    'version': '18.0.3.0.383',
+    'post_init_hook': 'post_init_hook',
     'category': 'Human Resources/Payroll',
     'countries': ['co'],
     'summary': 'Generación y envío de Nómina Electrónica a la DIAN (Resolución 000013 de 2021)',
@@ -36,6 +37,7 @@ Funcionalidades principales:
         'l10n_co',
         'l10n_latam_base',
         'hr_holidays',
+        'hr_payroll_holidays',          # Q-124: la ausencia «por aplazar» (se instala sola con nómina y ausencias)
         'certificate',
     ],
     'external_dependencies': {
@@ -70,6 +72,7 @@ Funcionalidades principales:
         'data/l10n_co_ausencias_data.xml',
         'data/l10n_co_work_entry_types_dias_data.xml',
         'data/hr_payroll_structure_special_data.xml',
+        'data/l10n_co_reintegro_data.xml',
         'data/hr_salary_rule_alinear_nativas.xml',
         'data/hr_salary_rule_auto_deductions.xml',
         'data/hr_salary_rule_tercero_origen.xml',
@@ -116,13 +119,16 @@ Funcionalidades principales:
         'views/l10n_co_ne_consecutivo_views.xml',
         'views/l10n_co_ne_exchange_views.xml',
         'views/l10n_co_nomina_ugpp_views.xml',
+        'views/l10n_co_cesantias_views.xml',
         # Despues de ugpp_views: usa su menu menu_l10n_co_nomina_reportes.
         'views/l10n_co_ne_documento_views.xml',
         'views/hr_salary_attachment_views.xml',
         'views/hr_contract_deductions_views.xml',
         'views/hr_contract_retefuente_views.xml',
+        'views/hr_work_entry_views.xml',
         # Reports
         'report/hr_payslip_ne_report.xml',
+        'data/mail_template_comprobante_colombia.xml',      # Q-72: después del informe que adjunta
         'report/comprobante_pago_report.xml',
         'report/representacion_grafica_report.xml',
         'report/ugpp_oficio_report.xml',

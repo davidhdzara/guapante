@@ -77,6 +77,15 @@
                         Revise el resumen y haga clic en "Generar Archivo PILA".
                     </div>
 
+                    <group invisible="not hay_mes_incompleto">
+                        <field name="hay_mes_incompleto" invisible="1"/>
+                        <field name="confirmo_mes_incompleto"/>
+                    </group>
+
+                    <div class="alert alert-warning" role="alert" invisible="not validation_warnings">
+                        <field name="validation_warnings" readonly="1"/>
+                    </div>
+
                     <div invisible="not validation_ok">
                         <group string="Resumen de la Planilla">
                             <group>
@@ -89,7 +98,11 @@
                             <group>
                                 <field name="summary_total_general"
                                        string="Total General Aportes"/>
+                                <field name="summary_total_fsp"/>
                             </group>
+                        </group>
+                        <group string="Diferencia planilla contra recibos" invisible="not summary_diferencias">
+                            <field name="summary_diferencias" nolabel="1" colspan="2"/>
                         </group>
                         <group string="Detalle de Aportes">
                             <group>

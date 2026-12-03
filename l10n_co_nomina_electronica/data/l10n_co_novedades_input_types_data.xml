@@ -108,8 +108,14 @@
         </record>
 
         <record id="input_co_int_ces" model="hr.payslip.input.type">
-            <field name="name">Intereses sobre Cesantías</field>
+            <field name="name">Intereses sobre cesantías del año en curso</field>
             <field name="code">CO_INT_CES</field>
+            <field name="country_id" ref="base.co"/>
+        </record>
+
+        <record id="input_co_int_ces_ant" model="hr.payslip.input.type">
+            <field name="name">Intereses sobre cesantías de años anteriores</field>
+            <field name="code">CO_INT_CES_ANT</field>
             <field name="country_id" ref="base.co"/>
         </record>
 
@@ -117,6 +123,8 @@
             <field name="name">Libranzas</field>
             <field name="code">CO_LIBRANZAS</field>
             <field name="country_id" ref="base.co"/>
+            <!-- H-F5-11: ninguna regla lee esta novedad (la libranza se descuenta desde la asignación salarial): no se ofrece. En una base existente la archiva la migración 18.0.3.0.343. -->
+            <field name="active" eval="False"/>
         </record>
 
         <record id="input_co_lic_mat" model="hr.payslip.input.type">
@@ -176,6 +184,13 @@
             <field name="country_id" ref="base.co"/>
             <field name="is_quantity" eval="True"/>
             <field name="l10n_co_ne_unidad">dias</field>
+        </record>
+
+        <!-- Q-127: solo cuando faltan en el sistema los meses para promediar la retencion de la bonificacion por retiro. Sin regla: solo la lee la retencion. -->
+        <record id="input_co_retiro_promedio" model="hr.payslip.input.type">
+            <field name="name">Retención por retiro: promedio mensual de pagos gravables</field>
+            <field name="code">CO_RETIRO_PROMEDIO</field>
+            <field name="country_id" ref="base.co"/>
         </record>
 
         <record id="input_co_sindicato" model="hr.payslip.input.type">

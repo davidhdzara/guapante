@@ -32,6 +32,7 @@ _logger = logging.getLogger(__name__)
 _MAPA_ESTADO_LEGACY = {
     'draft': ('draft', None),
     'generated': ('ready', None),
+    'demo': ('ready', None),          # Q-44: validado en demo, sin envío
     'sent': ('draft', 'invoice_pending'),
     'uncertain': ('draft', 'invoice_pending'),
     'accepted': ('draft', 'invoice_accepted'),
@@ -82,6 +83,10 @@ class L10nCoNeDocumento(models.Model):
                                       help='Recibos con los que se arma el XML: los propios y, en una nota de ajuste, '
                                            'los de la cadena de documentos (doc 53 §23.16, D-1).')
 
+    xml_recibo_ids = fields.Many2many(
+        'hr.payslip', 'l10n_co_ne_documento_xml_recibo_rel', 'documento_id', 'payslip_id', string='Recibos del XML generado', copy=False, readonly=True, check_company=True,
+        help='Q-111: los recibos con los que se armó el último XML generado; cada envío guarda los de su CUNE. Vacío si el XML se generó antes de la versión 18.0.3.0.347.')
+
     etapa = fields.Selection([('draft', 'Borrador'), ('ready', 'Listo')], string='Etapa', default='draft',
                              required=True, copy=False,
                              help='Preparación previa al envío: Borrador (composición editable) y Listo (validado).')
@@ -99,6 +104,7 @@ class L10nCoNeDocumento(models.Model):
         ('invoice_pending', 'Pendiente'),
         ('invoice_rejected', 'Rechazado'),
         ('invoice_accepted', 'Aceptado'),
+        ('invoice_demo', 'Validado en demo (no enviado)'),
     ], string='Estado DIAN', compute='_compute_state', store=True, copy=False, index=True)
     intento_ids = fields.One2many('l10n.co.ne.documento.intento', 'documento_id', string='Intentos')
     message = fields.Html(string='Motivo', compute='_compute_message', sanitize=False)
@@ -179,7 +185,8 @@ class L10nCoNeDocumento(models.Model):
                 base = '%s (%s)' % (base, doc.segmento)       # H-F3-04: el tramo del mes
             doc.name = ('%s %s' % (_('Ajuste'), base) if doc.is_adjustment else base).strip()
 
-    @api.depends('payslip_ids', 'payslip_ids.state', 'is_adjustment', 'adjustment_type', 'parent_id')
+    @api.depends('payslip_ids', 'payslip_ids.state', 'payslip_ids.paid_date', 'parent_id', 'parent_id.payslip_ids.state', 'parent_id.payslip_ids.paid_date', 'is_adjustment', 'adjustment_type',
+                 'cune', 'xml_recibo_ids', 'intento_ids.recibo_ids', 'intento_ids.state', 'sending_data', 'incierto')
     def _compute_recibo_xml_ids(self):
         for doc in self:
             doc.recibo_xml_ids = doc._ne_recibos_para_xml()
@@ -187,13 +194,23 @@ class L10nCoNeDocumento(models.Model):
     def _ultimo_intento(self):
         """Último intento (como el nativo: ``.sorted()[:1]``); el orden es por fecha y luego id."""
         self.ensure_one()
-        return self.intento_ids.sorted(lambda i: (i.datetime or _dt.min, i.id), reverse=True)[:1]
+        intentos = self.intento_ids.sorted(lambda i: (i.datetime or _dt.min, i.id), reverse=True)
+        ultimo = intentos[:1]
+        if ultimo.state == 'invoice_demo':
+            # Q-44: una validación en demo no tapa un envío real del mismo XML (p. ej. uno fallido que pudo haber llegado).
+            return intentos.filtered(lambda i: i.state != 'invoice_demo' and i.identifier == ultimo.identifier)[:1] or ultimo
+        return ultimo
+
+    def _ne_estado_ante_dian(self):
+        """El estado frente a la DIAN: «Validado en demo» no es ninguno (el documento no viajó y se compone, se genera y se envía como uno sin enviar)."""
+        self.ensure_one()
+        return False if self.state == 'invoice_demo' else self.state
 
     @api.depends('intento_ids.state', 'intento_ids.datetime', 'intento_ids.identifier', 'cune')
     def _compute_state(self):
         for doc in self:
             ultimo = doc._ultimo_intento()
-            if not ultimo or (ultimo.state == 'invoice_rejected' and ultimo.identifier != doc.cune):
+            if not ultimo or (ultimo.state in ('invoice_rejected', 'invoice_demo') and ultimo.identifier != doc.cune):
                 # Sin envío, o el rechazo fue de un XML ANTERIOR: el documento se regeneró (CUNE nuevo; el número se conserva si ``_ne_numero_se_conserva``) y el XML vigente todavía no se envió: sin estado
                 # DIAN. El intento rechazado queda en el historial como evidencia.
                 doc.state = False
@@ -209,6 +226,21 @@ class L10nCoNeDocumento(models.Model):
         """El último envío del XML vigente si recibió la regla 90 y sigue sin veredicto; vacío si no."""
         self.ensure_one()
         return self._ultimo_intento().filtered(lambda i: not self.eliminado and i.identifier == self.cune and i.state == 'invoice_pending' and i._ne_recibio_regla_90())
+
+    def _ne_rechazado_por_regenerar(self):
+        """Rechazado por la DIAN y sin nada pendiente (ni en la cola, ni incierto, ni otro envío sin veredicto): se corrige, se recompone, se regenera y se envía en el MISMO documento (.338)."""
+        self.ensure_one()
+        return self.state == 'invoice_rejected' and not self.is_being_sent and not self.incierto and not self._ne_envios_sin_rechazo()
+
+    def _ne_tiene_historia(self):
+        """XML, número o envíos: un documento así no se borra (``unlink``)."""
+        self.ensure_one()
+        return bool(self.legacy or self.cune or self.consecutive or self.xml_attachment_id or self.intento_ids)
+
+    def _ne_se_compone(self):
+        """True si sus recibos todavía pueden cambiar: sin enviar o rechazado (``_ne_rechazado_por_regenerar``), fuera de la cola y sin envío incierto. Lo demás ya viajó o puede estar viajando (D-5)."""
+        self.ensure_one()
+        return not self.is_being_sent and not self.incierto and (not self._ne_estado_ante_dian() or self._ne_rechazado_por_regenerar())
 
     @api.depends('intento_ids.message', 'intento_ids.datetime')
     def _compute_message(self):
@@ -293,21 +325,38 @@ class L10nCoNeDocumento(models.Model):
         """Recibos pagados (hechos o pagados, no notas de crédito) del empleado cuya PRIMERA fecha de pago cae en el
         mes ``period``. Con fuente 'recibo' filtra en SQL por fecha; con 'contabilidad' calcula por recibo. NO entran
         las notas de ajuste por recibo, los recibos de un documento migrado (legacy) ni los de habilitación."""
+        return self._ne_recibos_pagados_en(company, employee, period).filtered(lambda s: not self._ne_motivo_no_entra(s))
+
+    @api.model
+    def _ne_recibos_pagados_en(self, company, employee, period):
+        """Los recibos pagados (hechos o pagados, sin notas de crédito ni de ajuste) del empleado cuya PRIMERA fecha de pago cae en el mes ``period``, todavía sin descartar los que no pueden entrar."""
         fin = (period.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
         dominio = [('company_id', '=', company.id), ('employee_id', '=', employee.id),
                    ('state', 'in', ('done', 'paid')), ('credit_note', '=', False),
                    ('l10n_co_ne_is_adjustment', '=', False)]
+        # Q-78: las cesantías anuales entran por devengo, en diciembre del año que liquidan, aunque se paguen en enero.
+        cesantias = self.env.ref('l10n_co_nomina_electronica.hr_payroll_structure_co_cesantias')
+        sin_devengo = dominio + [('struct_id', '!=', cesantias.id)]
         if company.l10n_co_ne_fuente_fecha_pago == 'recibo':
-            recibos = self.env['hr.payslip'].search(dominio + [('paid_date', '>=', period), ('paid_date', '<=', fin)])
+            recibos = self.env['hr.payslip'].search(sin_devengo + [('paid_date', '>=', period), ('paid_date', '<=', fin)])
         else:
-            candidatos = self.env['hr.payslip'].search(dominio)
-            recibos = candidatos.filtered(lambda s: s._ne_fechas_segun_contabilidad()
-                                          and period <= s._ne_fechas_segun_contabilidad()[0] <= fin)
-        return recibos.filtered(lambda s: not self._ne_motivo_no_entra(s))
+            recibos = self.env['hr.payslip'].search(sin_devengo).filtered(lambda s: s._ne_fechas_segun_contabilidad() and period <= s._ne_fechas_segun_contabilidad()[0] <= fin)
+        if period.month == 12:
+            recibos |= self.env['hr.payslip'].search(dominio + [('struct_id', '=', cesantias.id), ('date_to', '>=', period.replace(day=1, month=1)), ('date_to', '<=', fin)])
+        return recibos
 
     @api.model
     def _ne_motivo_no_entra(self, slip):
         """Motivo (texto) por el que un recibo NO puede entrar a un documento mensual, o False si puede."""
+        motivo = self._ne_motivo_propio_no_entra(slip)
+        if motivo:
+            return motivo
+        documentos = self._ne_retienen_en_otro_mes(slip)          # Q-111
+        return self._ne_texto_en_otro_documento(slip, documentos) if documentos else False
+
+    @api.model
+    def _ne_motivo_propio_no_entra(self, slip):
+        """Lo que impide entrar al recibo por lo que él mismo es (ajuste por recibo, migrado, habilitación, reembolso)."""
         if slip.l10n_co_ne_is_adjustment:
             return _('El recibo "%s" es una nota de ajuste por recibo: no entra a un documento mensual.',
                      slip.display_name)
@@ -317,7 +366,214 @@ class L10nCoNeDocumento(models.Model):
         if slip._ne_historia_solo_habilitacion():
             return _('El recibo "%s" solo tiene historia de habilitación (pruebas): no entra a un documento real.',
                      slip.display_name)
+        if slip.credit_note:
+            return _('El recibo "%s" es un reembolso: no se reporta a la DIAN.', slip.display_name)
+        if slip._ne_reembolsos()[0]:      # .340: con duda no se saca aquí; la validación y el envío se detienen
+            return _('El recibo "%s" fue anulado por un reembolso confirmado: no se reporta a la DIAN.', slip.display_name)
         return False
+
+    # ──────────────────────────────────────────────────────────────────
+    # Q-111: un recibo reportado no cambia de cadena
+    # ──────────────────────────────────────────────────────────────────
+    def _ne_recibos_del_cune(self, cune):
+        """Lo grabado del XML con ``cune``: el último envío de ese CUNE que lo tiene y, sin envío, lo grabado al generarlo. Vacío si no hay registro."""
+        self.ensure_one()
+        envios = self.intento_ids.filtered(lambda i: i.identifier == cune and i.recibo_ids).sorted(lambda i: (i.datetime or _dt.min, i.id))
+        return envios[-1:].recibo_ids or (self.xml_recibo_ids if cune and cune == self.cune else self.env['hr.payslip'])
+
+    def _ne_recibos_del_intento(self, intento, para_retener=False):
+        """Lo que llevó el XML de ``intento``. Sin registro (envíos anteriores a .347) se toma de más: los recibos del intercambio de ENVÍO (los de una consulta son los enlazados ese día) y los enlazados a este documento
+        y, en una nota, a los de arriba. ``para_retener``: en una nota sin registro, además los que viajaron arriba (``_ne_enviados_arriba``)."""
+        self.ensure_one()
+        if intento.recibo_ids:
+            return intento.recibo_ids
+        del_cune = self.intento_ids.filtered(lambda i: i.identifier == intento.identifier).exchange_id.filtered(lambda e: e.operation in _OPERACIONES_ENVIO)
+        envios = del_cune or self.exchange_ids.filtered(lambda e: e.operation in _OPERACIONES_ENVIO)
+        recibos = envios.payslip_ids | self._ne_con_sus_padres().payslip_ids
+        return recibos | self._ne_enviados_arriba() if para_retener else recibos
+
+    def _ne_enviados_arriba(self):
+        """Los recibos de los intercambios de envío de los documentos de arriba de una nota, solo de un CUNE aceptado o sin veredicto: lo que viajó en un envío rechazado no se reportó. Vacío en un original. Una nota deriva sus
+        recibos de ellos: no están en su propio intercambio y, sin registro, pueden haber dejado de estar enlazados (un caso movido antes de .347)."""
+        self.ensure_one()
+        recibos = self.env['hr.payslip']
+        for doc in self._ne_con_sus_padres() - self:
+            vivos = {intento.identifier for intento in doc._ne_envios_sin_rechazo()} | {intento.identifier for intento in doc.intento_ids if intento.state == 'invoice_accepted'}
+            envios = doc.intento_ids.filtered(lambda i: i.identifier in vivos).exchange_id.filtered(lambda e: e.operation in _OPERACIONES_ENVIO)
+            recibos |= envios.payslip_ids
+        return recibos
+
+    def _ne_recibos_aceptados(self, para_retener=False):
+        """Lo que llevó el XML que la DIAN aceptó de este documento."""
+        self.ensure_one()
+        recibos = self.env['hr.payslip']
+        for intento in self.intento_ids.filtered(lambda i: i.state == 'invoice_accepted'):
+            recibos |= self._ne_recibos_del_intento(intento, para_retener)
+        return recibos
+
+    def _ne_recibos_sin_veredicto(self):
+        """Lo que este documento lleva en un envío que puede estar en la DIAN sin veredicto (pendiente, fallido, incierto) o en la cola."""
+        self.ensure_one()
+        recibos = self.env['hr.payslip']
+        for intento in self._ne_envios_sin_rechazo():
+            if intento.state != 'invoice_accepted':
+                recibos |= self._ne_recibos_del_intento(intento, para_retener=True)
+        if self.is_being_sent or self.incierto:
+            recibos |= self._ne_recibos_para_xml()
+            if not self._ne_recibos_del_cune(self.cune):
+                recibos |= self._ne_enviados_arriba()
+        return recibos
+
+    @api.model
+    def _ne_documentos_que_retienen(self, recibo):
+        """Los documentos que hoy retienen ``recibo`` (solo lectura, en sudo): (a) el aceptado VIGENTE de cualquier cadena que lo llevó; (b) uno en cola o con un envío sin veredicto que lo lleva; (c) con una «Eliminar» sin
+        rechazar en la cadena, el que volvería a regir si lo llevó. Libre: nunca viajó, rechazado sin nada pendiente, eliminado, o el vigente ya no lo lleva."""
+        Documento = self.sudo()
+        recibo = recibo.sudo()
+        candidatos = recibo.l10n_co_ne_documento_id | Documento.search(
+            ['|', '|', ('xml_recibo_ids', 'in', recibo.ids), ('intento_ids.recibo_ids', 'in', recibo.ids), ('exchange_ids.payslip_ids', 'in', recibo.ids)])
+        retienen = vistos = Documento.browse()
+        for candidato in candidatos:
+            if candidato in vistos:
+                continue
+            cadena = candidato._ne_cadena()
+            vistos |= cadena
+            if not (cadena.intento_ids or cadena.filtered(lambda d: d.is_being_sent or d.incierto)):
+                continue          # nada de esta cadena ha viajado ni está en la cola
+            vigente = candidato._ne_ultimo_aceptado()
+            if vigente and recibo in vigente._ne_recibos_aceptados(para_retener=True):
+                retienen |= vigente
+            for doc in cadena.filtered(lambda d: not d.eliminado and not d._ne_es_nota_eliminar()):
+                if recibo in doc._ne_recibos_sin_veredicto():
+                    retienen |= doc
+            if vigente and cadena.filtered(lambda d: d._ne_es_nota_eliminar() and not d.eliminado and d.state != 'invoice_accepted' and not d._ne_rechazado_por_regenerar()):
+                revive = candidato._ne_ultimo_aceptado(sin=vigente)
+                if revive and recibo in revive._ne_recibos_aceptados(para_retener=True):
+                    retienen |= revive
+        return retienen
+
+    def _ne_retenidos_por_su_cadena(self, recibos):
+        self.ensure_one()
+        cadena = self._ne_cadena()
+        return recibos.filtered(lambda s: s._ne_documentos_que_lo_retienen() & cadena)
+
+    def _ne_retenidos_por_otra_cadena(self, recibos):
+        """De ``recibos``, los que retiene un documento que no es de esta cadena (una nota deriva los de su original: eso no la estorba)."""
+        self.ensure_one()
+        cadena = self._ne_cadena()
+        return recibos.filtered(lambda s: s._ne_documentos_que_lo_retienen() - cadena)
+
+    def _ne_por_adoptar(self, recibos):
+        """De ``recibos``, los que no están en esta cadena y ningún otro documento retiene: sin documento, o libres que siguen enlazados a otra cadena."""
+        self.ensure_one()
+        cadena = self._ne_cadena()
+        ajenos = recibos.filtered(lambda s: s.l10n_co_ne_documento_id not in cadena)
+        return ajenos - self._ne_retenidos_por_otra_cadena(ajenos)
+
+    @api.model
+    def _ne_retienen_en_otro_mes(self, slip):
+        """Los documentos de OTRO mes que retienen ``slip``, según el mes de su primera fecha de pago de hoy. Sin fecha, ninguno (corre dentro de búsquedas: no lanza)."""
+        retienen = slip._ne_documentos_que_lo_retienen()
+        if not retienen:
+            return retienen
+        try:
+            mes = slip.sudo()._ne_fecha_pago().replace(day=1)
+        except UserError:
+            return retienen.browse()
+        return retienen.filtered(lambda d: d.period != mes)
+
+    @api.model
+    def _ne_texto_en_otro_documento(self, slip, documentos):
+        estados = dict(self._fields['state'].selection)
+        sin_estado = _('sin veredicto')
+        nombres = []
+        for documento in documentos:
+            nombres.append('"%s" (%s)' % (documento.display_name, estados.get(documento.state) or sin_estado))
+        return _('El recibo "%(recibo)s" ya está en el documento %(documentos)s: no entra en otro mes mientras ese documento lo retenga. Con el documento aceptado, desde el documento original, corríjalo con una nota de ajuste «Reemplazar» '
+                 '(sale sin él; «Eliminar» solo si es su único recibo y la cadena no ha dejado fuera otro recibo): queda libre cuando la DIAN acepte la nota.', recibo=slip.display_name, documentos=', '.join(nombres))
+
+    @api.model
+    def _ne_recibos_en_otro_documento(self, company, employee, period):
+        """``[(recibo, documentos)]``: los recibos pagados en el mes que no entran SOLO porque un documento de otro mes los retiene."""
+        retenidos = []
+        if not company.l10n_co_ne_fuente_fecha_pago:
+            return retenidos          # sin fuente de la fecha de pago no hay mes que comparar
+        for slip in self.sudo()._ne_recibos_pagados_en(company, employee, period):          # solo lectura: quien opera la nómina puede no ver los asientos de donde salen las fechas
+            if self._ne_motivo_propio_no_entra(slip):
+                continue
+            documentos = self._ne_retienen_en_otro_mes(slip)
+            if documentos:
+                retenidos.append((slip, documentos))
+        return retenidos
+
+    def _ne_recibos_liberados(self):
+        """Los recibos que un documento aceptado de la cadena llevó y el vigente ya no lleva: pudieron pasar a otro documento."""
+        self.ensure_one()
+        doc = self.sudo()
+        vigente = doc._ne_ultimo_aceptado()
+        llevados = self.sudo().env['hr.payslip']
+        if vigente:
+            for aceptado in doc._ne_cadena().filtered(lambda d: d.state == 'invoice_accepted' and not d.eliminado and not d._ne_es_nota_eliminar()):
+                llevados |= aceptado._ne_recibos_aceptados()
+            llevados -= vigente._ne_recibos_aceptados()
+        return llevados
+
+    def _ne_texto_solo_reemplazar(self, liberados):
+        return _('El documento "%(doc)s" no admite una nota «Eliminar»: una nota ya aceptada dejó fuera %(recibos)s, que pudo pasar a otro documento, y «Eliminar» volvería a dejar vigente un documento que lo reporta. '
+                 'Corríjalo con una nota «Reemplazar».', doc=self.display_name, recibos=', '.join(liberados.mapped('display_name')))
+
+    def _ne_texto_salida_con_aceptado(self):
+        """Cómo sacar un recibo de este documento aceptado que lo retiene (Q-111): la nota se crea desde el original, solo puede haber una abierta y, con un recibo ya liberado, la cadena no admite «Eliminar»."""
+        self.ensure_one()
+        doc = self.sudo()
+        original = doc._ne_con_sus_padres().filtered(lambda d: not d.is_adjustment)[:1] or doc
+        textos = []
+        abierta = doc._ne_nota_en_curso()[:1]
+        if abierta and abierta._ne_tiene_historia():
+            textos.append(_('La cadena tiene abierta la nota "%s", que ya tiene XML, número o envíos y no se puede borrar: termínela primero; si no se puede generar ni enviar, hoy no hay una salida para este caso.', abierta.display_name))
+        elif abierta:
+            textos.append(_('Primero termine o borre la nota abierta "%s": solo puede haber una.', abierta.display_name))
+        textos.append(_('Desde el documento original "%s" cree una nota de ajuste «Reemplazar», que sale sin el recibo, y cuando la DIAN la acepte reintente este envío.', original.display_name))
+        if doc._ne_recibos_liberados():
+            textos.append(_('Si el recibo es el único del documento, hoy no hay una salida para este caso: una nota ya aceptada dejó fuera un recibo de la cadena, que por eso no admite «Eliminar».'))
+        else:
+            textos.append(_('Si el recibo es el único del documento, la nota es «Eliminar».'))
+        return ' '.join(textos)
+
+    def _ne_exigir_recibos_libres(self):
+        """Ningún XML se genera ni sale con un recibo que retiene otra cadena (un caso ya dañado), ni una «Eliminar» en una cadena con un recibo liberado."""
+        self.ensure_one()
+        if self._ne_es_nota_eliminar():
+            liberados = self._ne_recibos_liberados()
+            if not liberados:
+                return
+            if self._ne_tiene_historia():          # ya existe y no se puede borrar: mientras siga abierta no admite otra nota
+                raise UserError(_(
+                    'La nota «Eliminar» "%(doc)s" no se puede generar ni enviar: una nota ya aceptada dejó fuera %(recibos)s, que pudo pasar a otro documento. Como esta nota ya tiene XML, número o envíos, no se puede '
+                    'borrar e impide crear otra: hoy no hay una salida para este caso.', doc=self.display_name, recibos=', '.join(liberados.mapped('display_name'))))
+            original = self._ne_con_sus_padres().filtered(lambda d: not d.is_adjustment)[:1] or self
+            raise UserError(_(
+                'El documento "%(original)s" no admite una nota «Eliminar»: una nota ya aceptada dejó fuera %(recibos)s, que pudo pasar a otro documento, y «Eliminar» volvería a dejar vigente un documento que lo reporta. '
+                'Primero borre la nota «Eliminar» "%(doc)s" y después, desde ese documento original, corríjalo con una nota «Reemplazar».',
+                original=original.display_name, recibos=', '.join(liberados.mapped('display_name')), doc=self.display_name))
+        retenidos = self._ne_retenidos_por_otra_cadena(self._ne_recibos_para_xml())
+        if not retenidos:
+            return
+        cadena = self._ne_cadena()
+        detalle, retienen = [], self.browse()
+        for recibo in retenidos:
+            otros = recibo._ne_documentos_que_lo_retienen() - cadena
+            retienen |= otros
+            detalle.append(_('El recibo "%(recibo)s" está en %(documentos)s.', recibo=recibo.display_name, documentos=', '.join('"%s"' % nombre for nombre in otros.mapped('display_name'))))
+        if self._ne_se_compone():
+            salida = _('Vuelva a preparar el mes del empleado («Enviar y Procesar» desde sus recibos) para sacarlo.')
+        elif 'invoice_sending_failed' in retienen.mapped('state'):
+            salida = _('Lo retiene un documento con un envío fallido: consulte su estado por CUNE. Si la DIAN lo aceptó, corríjalo con una nota de ajuste «Reemplazar»; si no lo conoce, hoy no hay una salida para este caso.')
+        elif retienen.filtered(lambda d: d.state != 'invoice_accepted'):
+            salida = _('Consulte el estado del documento que lo retiene o espere el veredicto de la DIAN.')
+        else:
+            salida = ' '.join(dict.fromkeys(documento._ne_texto_salida_con_aceptado() for documento in retienen))          # dos documentos de una cadena dan el mismo texto
+        raise UserError(_('El documento "%(doc)s" no se puede generar ni enviar. %(detalle)s %(salida)s', doc=self.display_name, detalle=' '.join(detalle), salida=salida))
 
     @api.model
     def _ne_recibos_que_faltan(self, company, employee, period, entran):
@@ -332,6 +588,55 @@ class L10nCoNeDocumento(models.Model):
             ('credit_note', '=', False), ('state', '!=', 'cancel'), ('l10n_co_ne_is_adjustment', '=', False),
             ('date_to', '>=', period), ('date_to', '<=', fin), ('id', 'not in', entran.ids)])
         return faltan.filtered(lambda s: not self._ne_motivo_no_entra(s) and not self._ne_tiene_fecha_pago(s))
+
+    @api.model
+    def _ne_dias_sin_nomina(self, company, employee, period):
+        """Q-70: ``(faltan, otros)`` del mes ``period``. ``faltan``: ``[(contrato, [días])]`` en que el contrato estaba vigente y ninguna nómina general ni liquidación confirmada (sin las reembolsadas) del empleado los
+        cubre; el día 31 no cuenta (mes comercial de 30 días). ``otros``: las que cubren días del mes y se pagaron en otro mes (van en el documento de ese mes)."""
+        fin = (period.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+        estructuras = [self.env.ref('l10n_co_nomina_electronica.%s' % nombre).id for nombre in ('hr_payroll_structure_co_nomina', 'hr_payroll_structure_co_liquidacion')]
+        recibos = self.env['hr.payslip'].sudo().search([
+            ('company_id', '=', company.id), ('employee_id', '=', employee.id), ('struct_id', 'in', estructuras), ('state', 'in', ('done', 'paid')),
+            ('credit_note', '=', False), ('l10n_co_ne_is_adjustment', '=', False), ('date_from', '<=', fin), ('date_to', '>=', period)])
+        recibos = recibos.filtered(lambda r: not r._ne_rete_reembolsado(self.env['hr.payslip']))
+        faltan = []
+        contratos = self.env['hr.contract'].sudo().search([
+            ('company_id', '=', company.id), ('employee_id', '=', employee.id), ('state', 'in', ('open', 'close')), ('date_start', '<=', fin),
+            '|', ('date_end', '=', False), ('date_end', '>=', period)], order='date_start, id')
+        for contrato in contratos:
+            dia, hasta, sin = max(period, contrato.date_start), min(fin, contrato.date_end or fin), []
+            while dia <= hasta:
+                if dia.day <= 30 and not any(r.date_from <= dia <= r.date_to for r in recibos):
+                    sin.append(dia)
+                dia += timedelta(days=1)
+            if sin:
+                faltan.append((contrato, sin))
+        otros = recibos.filtered(lambda r: r._ne_fecha_pago_o_falso() and not period <= r._ne_fecha_pago_o_falso() <= fin)
+        return faltan, otros
+
+    @api.model
+    def _ne_avisos_dias_del_mes(self, company, employee, period):
+        """Q-70: ``(texto de los días sin nómina, texto de los pagados en otro mes)``, cada uno False si no hay; solo con el mes terminado. Los usan el documento y el asistente de envío."""
+        fin = (period.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+        if fields.Date.context_today(self) <= fin:
+            return False, False
+        faltan, otros = self._ne_dias_sin_nomina(company, employee, period)
+        sin = ' '.join(_(
+            'A %(empleado)s le falta la nómina de los días %(dias)s de %(mes)s: el contrato «%(contrato)s» estaba vigente y ningún recibo confirmado los cubre, así que no se reportan. Calcule y confirme ese recibo o '
+            'confirme el mes incompleto.', empleado=employee.name, dias=self._ne_texto_dias(dias), mes=period.strftime('%Y-%m'), contrato=contrato.name) for contrato, dias in faltan)
+        pagados = otros and _('Hay días de %(mes)s pagados en otro mes, que van en el documento de ese mes: %(recibos)s.', mes=period.strftime('%Y-%m'), recibos=', '.join(otros.mapped('display_name')))
+        return sin or False, pagados or False
+
+    @staticmethod
+    def _ne_texto_dias(dias):
+        """«1 a 15, 20»: los días de un mes agrupados en tramos seguidos."""
+        tramos = []
+        for dia in dias:
+            if tramos and dia.day == tramos[-1][1] + 1:
+                tramos[-1][1] = dia.day
+            else:
+                tramos.append([dia.day, dia.day])
+        return ', '.join(str(a) if a == b else '%s a %s' % (a, b) for a, b in tramos)
 
     @api.model
     def _ne_tiene_fecha_pago(self, slip):
@@ -406,26 +711,26 @@ class L10nCoNeDocumento(models.Model):
             if previo.is_adjustment and not previo.legacy:
                 # D-M: un recibo adoptado cuya fecha de pago pasó a otro mes sale de la nota abierta; una nota ya
                 # enviada no se toca (``_ne_validar`` deja la alerta persistente ``recibo_otro_mes``).
-                if not previo.state and not previo.is_being_sent and not previo.incierto:
+                if previo._ne_se_compone():
                     previo._ne_componer_adoptados(previo.payslip_ids & previo._ne_recibos_del_segmento())
                 previo._ne_validar()
                 continue
-            if previo.legacy or previo.state or previo.incierto:
+            if previo.legacy or not previo._ne_se_compone():          # Q-111: tampoco uno en cola
                 continue
             previo._ne_componer(previo._ne_recibos_del_segmento())
-            if previo.payslip_ids:
-                previo._ne_validar()
+            if previo.payslip_ids or previo.consecutive or previo.intento_ids:
+                previo._ne_validar()          # con historia ante la DIAN no se borra (``unlink``): queda con la alerta «sin recibos»
             else:
                 previo.unlink()
         return resultado
 
     @api.model
     def _ne_segmentos_coinciden(self, mes, segmentos, existentes):
-        """¿Lo ya transmitido del mes cabe en SU segmento de hoy? Cada documento congelado (con estado DIAN, en la cola o incierto) debe tener todos sus recibos (y los de sus notas) dentro del segmento que le
+        """¿Lo ya transmitido del mes cabe en SU segmento de hoy? Cada documento congelado (``not _ne_se_compone()``: enviado sin rechazo, en la cola o incierto) debe tener todos sus recibos (y los de sus notas) dentro del segmento que le
         toca por su número. Con un solo segmento y sin documentos de segmento > 1 es verdadero sin mirar (es el comportamiento de siempre). Si es falso no se mueve ni se crea nada (Q6 del TL)."""
         if len(segmentos) <= 1 and not any(d.segmento > 1 for d in existentes):
             return True
-        congelados = existentes.filtered(lambda d: d.state or d.is_being_sent or d.incierto)
+        congelados = existentes.filtered(lambda d: not d._ne_se_compone())
         return all(d.segmento <= len(segmentos) and ((d._ne_cadena().payslip_ids & mes) <= segmentos[d.segmento - 1]) for d in congelados)
 
     @api.model
@@ -440,7 +745,7 @@ class L10nCoNeDocumento(models.Model):
         existentes = self.search([
             ('company_id', '=', company.id), ('employee_id', '=', employee.id), ('period', '=', period),
             ('is_adjustment', '=', False), ('legacy', '=', False), ('eliminado', '=', False)], order='segmento, id')
-        congelados = existentes.filtered(lambda d: d.state or d.is_being_sent or d.incierto)
+        congelados = existentes.filtered(lambda d: not d._ne_se_compone())
         if not self._ne_segmentos_coinciden(mes, segmentos, existentes):
             for doc in existentes:
                 doc._ne_validar()
@@ -453,10 +758,10 @@ class L10nCoNeDocumento(models.Model):
                     continue      # abriría un segmento ANTES de uno ya transmitido: no se crea (el aviso lo da el recibo y ``_ne_validar``)
                 doc = self.create({'company_id': company.id, 'employee_id': employee.id, 'period': period, 'segmento': numero})
                 existentes |= doc
-            # Solo se recompone un documento SIN estado DIAN: uno con envío fallido (``invoice_sending_failed``) pudo haber
+            # Se recompone un documento SIN estado DIAN o RECHAZADO (.338): uno con envío fallido (``invoice_sending_failed``) pudo haber
             # llegado a la DIAN, así que se reenvía el MISMO XML y su composición no cambia (solo se valida y alerta);
             # mismo criterio que un envío incierto (doc 53 §28.7, D6).
-            if not doc.state and not doc.is_being_sent and not doc.incierto:
+            if doc._ne_se_compone():
                 anterior = existentes.filtered(lambda d: d.segmento == numero - 1)[:1] if numero > 1 else self.browse()
                 if doc.novedad_de_id != anterior:
                     doc.novedad_de_id = anterior
@@ -466,7 +771,8 @@ class L10nCoNeDocumento(models.Model):
                 # documento aceptado; sin nota abierta queda la alerta persistente ``recibo_tardio``.
                 nota = doc._ne_nota_abierta()
                 if nota:
-                    nota._ne_componer_adoptados(doc._ne_adoptables(segmento, nota))
+                    if nota._ne_se_compone():          # Q-111: a una nota con envío fallido no se le suman recibos que su XML no lleva
+                        nota._ne_componer_adoptados(doc._ne_adoptables(segmento, nota))
                     nota._ne_validar()
                     resultado['documentos'] |= nota
             doc._ne_validar()
@@ -486,15 +792,86 @@ class L10nCoNeDocumento(models.Model):
             ('segmento', '=', segmento), ('is_adjustment', '=', False), ('legacy', '=', False), ('eliminado', '=', False)], limit=1)
         return doc or self.create({'company_id': company.id, 'employee_id': employee.id, 'period': period, 'segmento': segmento})
 
+    def _ne_los_que_puede_llevar(self, recibos):
+        """Un recibo que retiene otra cadena no se mueve (Q-111). H-F3-04: uno que ya está en un documento TRANSMITIDO de otro segmento tampoco."""
+        self.ensure_one()
+        recibos = recibos.filtered(lambda slip: not (
+            slip.l10n_co_ne_documento_id and slip.l10n_co_ne_documento_id != self and slip.l10n_co_ne_documento_id.segmento != self.segmento
+            and (slip.l10n_co_ne_documento_id.is_being_sent
+                 or (slip.l10n_co_ne_documento_id._ne_estado_ante_dian() and not slip.l10n_co_ne_documento_id._ne_rechazado_por_regenerar()))))
+        return recibos - self._ne_retenidos_por_otra_cadena(recibos)
+
+    def _ne_composicion_de_hoy(self):
+        """Los recibos que «Preparar» le pondría HOY a este documento (a una nota, los que adoptaría), o ``None`` si no hay con qué compararlo: «Eliminar», migrado o eliminado, o un mes partido en segmentos cuyos
+        documentos transmitidos ya no coinciden (ahí «Preparar» no recompone). Solo recibos con fecha de pago en el mes y sin motivo para no entrar."""
+        self.ensure_one()
+        if self.legacy or self.eliminado or self._ne_es_nota_eliminar():
+            return None
+        original = self._ne_con_sus_padres().filtered(lambda d: not d.is_adjustment)[:1]
+        if not original:
+            return None
+        mes = self._ne_recibos_del_mes(self.company_id, self.employee_id, self.period)
+        segmentos = self._ne_segmentar(self.company_id, mes)
+        existentes = self.search([
+            ('company_id', '=', self.company_id.id), ('employee_id', '=', self.employee_id.id), ('period', '=', self.period),
+            ('is_adjustment', '=', False), ('legacy', '=', False), ('eliminado', '=', False)], order='segmento, id')
+        if not self._ne_segmentos_coinciden(mes, segmentos, existentes):
+            return None
+        del_segmento = segmentos[original.segmento - 1] if 0 < original.segmento <= len(segmentos) else mes.browse()
+        return original._ne_adoptables(del_segmento, self) if self.is_adjustment else self._ne_los_que_puede_llevar(del_segmento)
+
+    def _ne_texto_de_la_diferencia(self, hoy):
+        partes = []
+        if hoy - self.payslip_ids:
+            partes.append(_('faltan %s', ', '.join((hoy - self.payslip_ids).mapped('display_name'))))
+        if self.payslip_ids - hoy:
+            partes.append(_('sobran %s', ', '.join((self.payslip_ids - hoy).mapped('display_name'))))
+        return '; '.join(partes)
+
+    def _ne_alerta_composicion(self):
+        """``(clave, mensaje)`` si lo que ya se envió (envío fallido o último aceptado) no es lo que hoy se compondría; ``False`` si no. No se recompone ni se frena el reintento: se avisa y se corrige con nota."""
+        self.ensure_one()
+        if self.state == 'invoice_sending_failed':
+            clave = 'fallo_envio_composicion'
+        elif self.state == 'invoice_accepted' and self == self._ne_ultimo_aceptado():
+            clave = 'aceptado_composicion'
+        else:
+            return False
+        hoy = self.sudo()._ne_composicion_de_hoy()          # solo lectura: con «Pagos de Contabilidad» las fechas salen de asientos que quien opera la nómina puede no ver
+        if hoy is None or hoy == self.payslip_ids:
+            return False
+        diferencia = self._ne_texto_de_la_diferencia(hoy)
+        if clave == 'fallo_envio_composicion':
+            return clave, _('El documento tuvo un envío fallido y su XML pudo haber llegado a la DIAN: no se recompone y se reintenta tal como está. Hoy este documento llevaría otros recibos (%s). Al ser aceptado, '
+                            'corrija con una nota de ajuste.', diferencia)
+        return clave, _('La DIAN aceptó el documento, pero hoy este documento llevaría otros recibos (%s). Corrija con una nota de ajuste.', diferencia)
+
+    def _ne_dejar_constancia_de_composicion(self, mensaje):
+        if not self.message_ids.filtered(lambda m: m.body and 'este documento llevaría otros recibos' in str(m.body)):
+            self._message_log(body=mensaje)          # sin exigir correo a quien opera
+
+    def _ne_avisar_composicion(self):
+        """Tras un envío o un veredicto. Nunca lanza: lo que ya se envió queda registrado aunque no se pueda comparar."""
+        for doc in self:
+            try:
+                with self.env.cr.savepoint():
+                    otras = [a for a in (doc.alertas or []) if a['key'] not in ('fallo_envio_composicion', 'aceptado_composicion')]
+                    aviso = doc._ne_alerta_composicion()
+                    if aviso:
+                        otras.append({'key': aviso[0], 'level': 'warning', 'message': aviso[1]})
+                        doc._ne_dejar_constancia_de_composicion(aviso[1])
+                    if otras != (doc.alertas or []):
+                        doc.alertas = otras
+            except Exception:      # noqa: BLE001
+                _logger.exception('Documento %s: no se pudo comparar lo enviado con los recibos de hoy', doc.id)
+
     def _ne_componer(self, recibos):
         """Deja exactamente ``recibos`` en el documento (los que ya no corresponden se sueltan) y fija el contrato.
         Solo se compone un documento sin transmitir (draft/ready/envío fallido): lo llama ``_ne_preparar``."""
         self.ensure_one()
-        # H-F3-04: un recibo que ya está en un documento TRANSMITIDO de otro segmento no se mueve nunca (con un solo segmento esto no filtra nada).
-        recibos = recibos.filtered(lambda slip: not (
-            slip.l10n_co_ne_documento_id and slip.l10n_co_ne_documento_id != self and slip.l10n_co_ne_documento_id.segmento != self.segmento
-            and (slip.l10n_co_ne_documento_id.state or slip.l10n_co_ne_documento_id.is_being_sent)))
+        recibos = self._ne_los_que_puede_llevar(recibos)
         sueltos = self.payslip_ids - recibos
+        sueltos -= self._ne_retenidos_por_su_cadena(sueltos)
         if sueltos:
             sueltos.write({'l10n_co_ne_documento_id': False})
         nuevos = recibos - self.payslip_ids
@@ -504,7 +881,7 @@ class L10nCoNeDocumento(models.Model):
         self.contract_id = contratos[-1:] or False
         if self.etapa == 'ready':
             self.etapa = 'draft'   # cambió la composición: se revalida
-        if (sueltos or nuevos) and not self.state and self.xml_attachment_id:
+        if (sueltos or nuevos) and not self._ne_estado_ante_dian() and self.xml_attachment_id:
             # El XML generado ya no corresponde a los recibos: se descarta para que NADA inconsistente se encole ni se
             # transmita (hay que volver a generarlo). El consecutivo no usado se conserva y se reutiliza (doc 53 §28.7).
             self.write({'xml_attachment_id': False, 'cune': False})
@@ -528,9 +905,9 @@ class L10nCoNeDocumento(models.Model):
             frontera = hijos
         return cadena
 
-    def _ne_ultimo_aceptado(self):
+    def _ne_ultimo_aceptado(self, sin=None):
         """Último documento ACEPTADO de la cadena (D9): el de intento aceptado más reciente que no esté eliminado ni
-        sea una nota Eliminar. Si no hay notas aceptadas, es el original."""
+        sea una nota Eliminar. Si no hay notas aceptadas, es el original. ``sin``: el que regiría si ese dejara de estar."""
         self.ensure_one()
 
         def fecha(doc):
@@ -539,7 +916,7 @@ class L10nCoNeDocumento(models.Model):
 
         candidatos = self._ne_cadena().filtered(
             lambda d: d.state == 'invoice_accepted' and not d.eliminado
-            and not (d.is_adjustment and d.adjustment_type == '2'))
+            and not (d.is_adjustment and d.adjustment_type == '2') and not (sin and d in sin))
         return candidatos.sorted(fecha)[-1:]
 
     def _ne_nota_en_curso(self):
@@ -549,16 +926,23 @@ class L10nCoNeDocumento(models.Model):
         return self._ne_cadena().filtered(lambda d: d.is_adjustment and d.state != 'invoice_accepted')
 
     def _ne_nota_abierta(self):
-        """Nota de la cadena que aún se puede componer: sin enviar (o con envío fallido) y fuera de la cola."""
+        """Nota de la cadena que aún se puede componer: sin enviar, rechazada o con envío fallido, y fuera de la cola."""
         self.ensure_one()
         return self._ne_nota_en_curso().filtered(
-            lambda d: d.state in (False, 'invoice_sending_failed') and not d.is_being_sent and not d.incierto)[:1]
+            lambda d: d._ne_se_compone() or (d.state == 'invoice_sending_failed' and not d.is_being_sent and not d.incierto))[:1]
+
+    def _ne_recomponer_nota_rechazada(self):
+        """Una nota «Reemplazar» rechazada, enviada desde el propio documento (sin recibos que preparen el mes), toma los recibos de hoy que le tocan (.338)."""
+        self.ensure_one()
+        if self.is_adjustment and self.adjustment_type == '1' and self._ne_rechazado_por_regenerar():
+            self._ne_componer_adoptados(self._ne_adoptables(self._ne_recibos_del_segmento(), self))
 
     def _ne_componer_adoptados(self, recibos):
         """Deja exactamente ``recibos`` como los recibos propios (adoptados) de la nota. NO toca el contrato (lo hereda de
         la cadena): una nota sin recibos propios no lo pierde (precisión (a))."""
         self.ensure_one()
         sueltos = self.payslip_ids - recibos
+        sueltos -= self._ne_retenidos_por_su_cadena(sueltos)
         if sueltos:
             sueltos.write({'l10n_co_ne_documento_id': False})
         nuevos = recibos - self.payslip_ids
@@ -598,6 +982,10 @@ class L10nCoNeDocumento(models.Model):
         if en_curso:
             raise UserError(_('Ya hay una nota de ajuste en curso para este documento: "%s". Termínela antes de crear '
                               'otra.', en_curso[:1].display_name))
+        if tipo == '2':
+            liberados = self._ne_recibos_liberados()          # Q-111, decisión (3)
+            if liberados:
+                raise UserError(self._ne_texto_solo_reemplazar(liberados))
         padre = self._ne_ultimo_aceptado()
         nota = self.create({
             'company_id': self.company_id.id, 'employee_id': self.employee_id.id, 'period': self.period,
@@ -608,13 +996,13 @@ class L10nCoNeDocumento(models.Model):
         return nota
 
     def _ne_adoptables(self, recibos, nota=None):
-        """De ``recibos`` (los pagados del mes), los que una nota de esta cadena puede adoptar: los que no están en
-        ningún documento, los que ya son de ``nota`` y (D-S, doc 53 §28.3) los de las notas ELIMINADAS de la cadena:
-        al eliminar una nota sus recibos quedan sin reportar y la siguiente Reemplazar debe llevarlos."""
+        """De ``recibos`` (los pagados del mes), los que una nota de esta cadena puede adoptar: los que no están en ningún documento, los que ya son de ``nota``, (D-S, doc 53 §28.3) los de las notas ELIMINADAS de la
+        cadena (al eliminar una nota sus recibos quedan sin reportar y la siguiente Reemplazar debe llevarlos) y (Q-111) los libres que siguen enlazados a otra cadena. Nunca uno que retiene otra cadena."""
         self.ensure_one()
         eliminadas = self._ne_cadena().filtered(lambda d: d.is_adjustment and d.eliminado)
-        return recibos.filtered(lambda s: not s.l10n_co_ne_documento_id or s.l10n_co_ne_documento_id in eliminadas
-                                or (nota and s.l10n_co_ne_documento_id == nota))
+        propios = recibos.filtered(lambda s: s.l10n_co_ne_documento_id and (s.l10n_co_ne_documento_id in eliminadas or (nota and s.l10n_co_ne_documento_id == nota)))
+        admitidos = (propios - self._ne_retenidos_por_otra_cadena(propios)) | self._ne_por_adoptar(recibos)
+        return recibos.filtered(lambda s: s in admitidos)
 
     def _ne_abrir_nota(self, tipo):
         nota = self.action_crear_ajuste(tipo)
@@ -651,7 +1039,40 @@ class L10nCoNeDocumento(models.Model):
                 'El documento ya fue aceptado por la DIAN: un cambio se corrige con una nota de ajuste.'))
         recibos_xml = self._ne_recibos_para_xml()
         if not recibos_xml:
-            alerta('sin_recibos', 'danger', _('El documento no tiene recibos pagados en el mes.'))
+            if not (self.is_adjustment and not self._ne_es_nota_eliminar()):
+                sin_recibos = _('El documento no tiene recibos pagados en el mes.')
+            elif self._ne_recibos_liberados():
+                sin_recibos = _('La nota «Reemplazar» queda sin recibos. Una nota anterior ya dejó fuera un recibo de la cadena, así que tampoco admite «Eliminar»: hoy no hay una salida para este caso.')
+            elif self._ne_tiene_historia():
+                sin_recibos = _('La nota «Reemplazar» queda sin recibos. Como ya tiene XML, número o envíos, no se puede borrar e impide crear otra nota: hoy no hay una salida para este caso.')
+            else:
+                sin_recibos = _('La nota «Reemplazar» queda sin recibos: bórrela y cree una nota «Eliminar».')
+            alerta('sin_recibos', 'danger', sin_recibos)
+        # Q-111: la nota que todavía se compone sale sin los recibos heredados que hoy se pagan en otro mes; y los del mes que retiene un documento de otro mes no entran.
+        if self.is_adjustment and not self._ne_es_nota_eliminar() and self._ne_se_compone() and self.parent_id:
+            fuera = self._ne_pagados_en_otro_mes(self.parent_id._ne_con_sus_padres().payslip_ids.filtered(lambda s: s.state in ('done', 'paid')))
+            if fuera:
+                alerta('recibo_fuera_de_la_nota', 'warning', _(
+                    'La nota sale sin estos recibos, que hoy tienen su fecha de pago en otro mes: %(recibos)s. Quedan libres cuando la DIAN la acepte.', recibos=', '.join(fuera.mapped('display_name'))))
+        if not self.legacy and not self.eliminado:
+            textos = []
+            for slip, documentos in self._ne_recibos_en_otro_documento(self.company_id, self.employee_id, self.period):
+                textos.append(self._ne_texto_en_otro_documento(slip, documentos))
+            if textos:
+                alerta('recibo_en_otro_documento', 'warning', ' '.join(textos))
+        # .340: un recibo propio anulado por un reembolso confirmado no puede viajar; con duda sobre cuál se anuló, tampoco.
+        anulados, dudas = (self.payslip_ids | recibos_xml | self._ne_reembolsados_pagados_del_mes())._ne_reembolsos()
+        if dudas and not self._ne_es_nota_eliminar():          # sobre un documento aceptado es solo un aviso
+            alerta('reembolso_dudoso', 'warning' if self.state == 'invoice_accepted' else 'danger', ' '.join(dudas))
+        for slip in anulados & self.payslip_ids:
+            if self.state == 'invoice_accepted':
+                alerta('recibo_reembolsado_%s' % slip.id, 'warning', _(
+                    'El recibo %(recibo)s de este documento fue anulado por un reembolso confirmado después de enviarlo: corríjalo con una nota de ajuste (Reemplazar sin ese recibo, o Eliminar si no queda ninguno).',
+                    recibo=slip.display_name))
+            elif not self._ne_es_nota_eliminar():
+                alerta('recibo_reembolsado_%s' % slip.id, 'danger', _(
+                    'El recibo %(recibo)s fue anulado por un reembolso confirmado y no puede viajar a la DIAN: vuelva a preparar el mes del empleado («Enviar y Procesar» desde sus recibos) para sacarlo.',
+                    recibo=slip.display_name))
         # Datos incompletos: los mismos prerrequisitos del ciclo por recibo, sin sus chequeos de estado.
         try:
             self.company_id._l10n_co_ne_validar_config()
@@ -670,26 +1091,23 @@ class L10nCoNeDocumento(models.Model):
                 except UserError:
                     otro_mes = True
                 if otro_mes:
-                    alerta('recibo_otro_mes_%s' % slip.id, 'warning', _(
-                        'La fecha de pago del recibo %(recibo)s ya no cae en el mes del documento.',
-                        recibo=slip.display_name))
+                    mensaje = _('La fecha de pago del recibo %(recibo)s ya no cae en el mes del documento.', recibo=slip.display_name)
+                    if not self._ne_se_compone():
+                        mensaje = '%s %s' % (mensaje, _('Con el documento aceptado, desde el documento original, corríjalo con una nota de ajuste «Reemplazar» (sale sin él; «Eliminar» solo si es su único recibo y la cadena no ha dejado fuera otro recibo): queda libre cuando la DIAN acepte la nota.'))
+                    alerta('recibo_otro_mes_%s' % slip.id, 'warning', mensaje)
         # Recibo pagado en el mes que no está en ningún documento y el original ya se transmitió (D-5): pide una nota.
-        if self.state and not self.is_adjustment and not self.legacy and not self.eliminado:
-            tardios = self._ne_recibos_del_segmento().filtered(
-                lambda s: not s.l10n_co_ne_documento_id)
+        por_regenerar = self._ne_rechazado_por_regenerar()
+        if self._ne_estado_ante_dian() and not por_regenerar and not self.is_adjustment and not self.legacy and not self.eliminado:
+            tardios = self._ne_por_adoptar(self._ne_recibos_del_segmento())
             if tardios:
                 alerta('recibo_tardio', 'warning', _(
                     'Hay recibos pagados del mes que no están en ningún documento: %(recibos)s. Cree una nota de '
                     'ajuste Reemplazar para incluirlos.', recibos=', '.join(tardios.mapped('display_name'))))
-        # Envío fallido: no se recompone (su XML pudo llegar a la DIAN); si el mes cambió, se avisa en vez de cambiarlo.
-        if self.state == 'invoice_sending_failed' and not self.is_adjustment and not self.legacy:
-            mes = self._ne_recibos_del_segmento()
-            if mes != self.payslip_ids:
-                alerta('fallo_envio_composicion', 'warning', _(
-                    'El documento tuvo un fallo de envío y su XML pudo haber llegado a la DIAN: no se recompone. Los '
-                    'recibos del mes ya no coinciden con los del documento (%(recibos)s). Reintente el envío tal como '
-                    'está y corrija el resto con una nota de ajuste.',
-                    recibos=', '.join(((mes - self.payslip_ids) | (self.payslip_ids - mes)).mapped('display_name'))))
+        # Envío fallido o aceptado: no se recompone; si hoy se compondría otra cosa, se avisa en el documento y en su historial.
+        aviso = self._ne_alerta_composicion()
+        if aviso:
+            alerta(aviso[0], 'warning', aviso[1])
+            self._ne_dejar_constancia_de_composicion(aviso[1])
         # H-F3-04: el mes partido en documentos por segmento (separación del mes, solo con el ajuste de la compañía encendido).
         for clave, nivel, mensaje in self._ne_alertas_segmento():
             alerta(clave, nivel, mensaje)
@@ -700,6 +1118,15 @@ class L10nCoNeDocumento(models.Model):
             alerta('faltan_recibos', 'warning', _(
                 'Hay recibos del mes que no están en el documento (sin pagar, pagados en otro mes o sin fecha de pago): %(recibos)s.',
                 recibos=', '.join(faltan.mapped('display_name'))), confirmable=True)
+        if not self.legacy and not self.eliminado and not self._ne_es_nota_eliminar():          # Q-70
+            sin_nomina, otro_mes = self._ne_avisos_dias_del_mes(self.company_id, self.employee_id, self.period)
+            if sin_nomina:
+                alerta('dias_sin_nomina', 'warning', sin_nomina, confirmable=True)
+            if otro_mes:
+                alerta('dias_en_otro_mes', 'info', otro_mes)
+        sin_cesantias = self._ne_alerta_cesantias()          # Q-78
+        if sin_cesantias:
+            alerta('cesantias_sin_recibo', 'warning', sin_cesantias)
         # Mes en curso sin liquidación final pagada (D14: confirmación explícita del usuario, no bloqueo).
         hoy = fields.Date.context_today(self)
         liquidacion = self.env.ref('l10n_co_nomina_electronica.hr_payroll_structure_co_liquidacion',
@@ -709,8 +1136,7 @@ class L10nCoNeDocumento(models.Model):
                 'El mes del documento no ha terminado y el empleado no tiene liquidación final pagada en él.'),
                 confirmable=True)
         # Plazo de transmisión (D10): solo alerta, no bloquea.
-        if self.fecha_limite and hoy > self.fecha_limite and self.state in (
-                False, 'invoice_sending_failed'):
+        if self.fecha_limite and hoy > self.fecha_limite and (self._ne_estado_ante_dian() in (False, 'invoice_sending_failed') or por_regenerar):
             alerta('plazo_vencido', 'warning', _(
                 'El plazo de transmisión venció el %(fecha)s (10 días hábiles del mes siguiente%(base)s). Se puede '
                 'transmitir igual: es una advertencia, no un bloqueo.', fecha=self.fecha_limite,
@@ -722,8 +1148,29 @@ class L10nCoNeDocumento(models.Model):
         alertas += self._ne_validar_xml()
         self.alertas = alertas
         bloqueos = [a for a in alertas if a['level'] == 'danger']
-        if not self.state:
+        if not self._ne_estado_ante_dian() or por_regenerar:
             self.etapa = 'draft' if bloqueos else 'ready'
+
+    def _ne_alerta_cesantias(self):
+        """Q-78: en diciembre se informan las cesantías del año: texto del aviso si un contrato del empleado vigente el 31 de diciembre las causa y no tiene su recibo anual confirmado; vacío si no aplica."""
+        self.ensure_one()
+        if not self.period or self.period.month != 12 or self.legacy or self.eliminado or self._ne_es_nota_eliminar():
+            return ''
+        inicio, fin = self.period.replace(month=1, day=1), self.period.replace(day=31)
+        Recibo = self.env['hr.payslip'].sudo()
+        contratos = self.env['hr.contract'].sudo().search([
+            ('employee_id', '=', self.employee_id.id), ('company_id', '=', self.company_id.id), ('state', 'in', ('open', 'close')), ('date_start', '<=', fin),
+            '|', ('date_end', '=', False), ('date_end', '>=', fin)]).filtered(lambda c: Recibo._ne_contrato_causa_cesantias(c, fin))
+        if not contratos:
+            return ''
+        anual = self.env.ref('l10n_co_nomina_electronica.hr_payroll_structure_co_cesantias')
+        confirmados = Recibo.search([
+            ('contract_id', 'in', contratos.ids), ('struct_id', '=', anual.id), ('state', 'in', ('done', 'paid')), ('credit_note', '=', False),
+            ('date_to', '>=', inicio), ('date_to', '<=', fin)]).filtered(lambda r: not r._ne_rete_reembolsado(Recibo.browse()))
+        if not contratos - confirmados.contract_id:
+            return ''
+        return _('Falta el recibo de cesantías anuales de %(anio)s de %(empleado)s, que se informa en este documento: genérelo con la estructura «Cesantías Anuales» y confírmelo antes de transmitir diciembre; después solo entra con una nota de ajuste.',
+                 anio=self.period.year, empleado=self.employee_id.name)
 
     def _ne_alertas_segmento(self):
         """``[(clave, nivel, mensaje)]`` del mes partido en segmentos (H-F3-04, doc 98). Vacío mientras la compañía tenga la separación apagada y el documento sea el segmento 1."""
@@ -750,7 +1197,7 @@ class L10nCoNeDocumento(models.Model):
             if not anterior:
                 alertas.append(('segmento_sin_anterior', 'danger', _(
                     'El documento del segmento %(n)s no tiene el documento del segmento anterior: vuelva a preparar el mes del empleado %(empleado)s.', n=self.segmento, empleado=self.employee_id.name)))
-            elif anterior.state != 'invoice_accepted' and not self.state:
+            elif anterior.state != 'invoice_accepted' and (not self._ne_estado_ante_dian() or self._ne_rechazado_por_regenerar()):
                 alertas.append(('segmento_espera', 'warning', _(
                     'Este documento queda pendiente hasta que "%(anterior)s" sea aceptado por la DIAN (la DIAN rechaza una «Novedad» sin el documento anterior recibido: NIE199a y NIE204a). Si se encola, '
                     'sale solo cuando el anterior esté aceptado.', anterior=anterior.display_name)))
@@ -759,7 +1206,7 @@ class L10nCoNeDocumento(models.Model):
         segmento = self._ne_recibos_del_segmento()
         propios = self._ne_cadena().payslip_ids & mes if not self.is_adjustment else self.payslip_ids & mes
         ajenos = propios - segmento
-        if ajenos and (self.state or self.is_being_sent):
+        if ajenos and (self.is_being_sent or (self._ne_estado_ante_dian() and not self._ne_rechazado_por_regenerar())):
             alertas.append(('segmento_no_coincide', 'warning', _(
                 'Estos recibos del documento ya no pertenecen a su segmento del mes (cambió el tipo de trabajador de un recibo): %(recibos)s. Un documento ya transmitido no se rehace ni se renumera: corríjalo con una nota de ajuste.',
                 recibos=', '.join(ajenos.mapped('display_name')))))
@@ -782,7 +1229,7 @@ class L10nCoNeDocumento(models.Model):
         documentos = self.search([
             ('company_id', '=', slip.company_id.id), ('employee_id', '=', slip.employee_id.id), ('period', '=', periodo),
             ('is_adjustment', '=', False), ('legacy', '=', False), ('eliminado', '=', False)])
-        congelados = documentos.filtered(lambda d: d.state or d.is_being_sent or d.incierto)
+        congelados = documentos.filtered(lambda d: not d._ne_se_compone())
         try:
             tipo = slip._ne_tipo_trabajador()
         except UserError:
@@ -877,13 +1324,51 @@ class L10nCoNeDocumento(models.Model):
         Un original: sus ``payslip_ids``. Una nota de ajuste NO reenlaza recibos: se derivan de la cadena (el
         documento padre y los de arriba, subiendo por ``parent_id``) más los propios, y solo cuentan los PAGADOS (un
         recibo cancelado del original sale solo). El M2O recibo → documento queda en el original. «Eliminar» no lleva
-        recibos ni pagos en su XML: si ya no queda ninguno confirmado, toma de la cadena solo los datos generales."""
+        recibos ni pagos en su XML: si ya no queda ninguno confirmado, toma de la cadena solo los datos generales.
+
+        Q-111: mientras el documento se compone (``_ne_se_compone``) son los de hoy (una nota «Reemplazar» deja fuera los que hoy se pagan en otro mes); en cola o ya enviado, lo grabado de su XML (sin registro, como antes)."""
         self.ensure_one()
+        compone = self._ne_se_compone()
+        if not compone:
+            grabados = self._ne_recibos_del_cune(self.cune)
+            if grabados:
+                return grabados
         if not self.is_adjustment:
             return self.payslip_ids
         recibos = self._ne_con_sus_padres().payslip_ids
+        if not recibos and self._ne_es_nota_eliminar() and self.parent_id:          # un original que se quedó sin recibos: los datos generales salen de lo que la DIAN aceptó (solo lectura)
+            return self.parent_id.sudo()._ne_recibos_aceptados().with_env(self.env)
         vigentes = recibos.filtered(lambda slip: slip.state in ('done', 'paid'))
+        vigentes -= vigentes._ne_reembolsos()[0]      # .340: lo anulado por un reembolso confirmado no vuelve a componerse
+        if compone and not self._ne_es_nota_eliminar():
+            vigentes -= self._ne_pagados_en_otro_mes(vigentes)
         return recibos if not vigentes and self._ne_es_nota_eliminar() else vigentes
+
+    def _ne_pagados_en_otro_mes(self, recibos):
+        """De ``recibos``, los que hoy tienen su primera fecha de pago fuera del mes del documento. Uno sin fecha no se saca: la nota se detiene con su motivo, como siempre."""
+        self.ensure_one()
+
+        def otro_mes(recibo):
+            try:
+                return recibo.sudo()._ne_fecha_pago().replace(day=1) != self.period
+            except UserError:
+                return False
+        return recibos.filtered(otro_mes)
+
+    def _ne_reembolsados_pagados_del_mes(self):
+        """Recibos del empleado, de un pago con reembolso confirmado, que figuran pagados en el mes del documento: por su fecha de pago según la fuente o, si solo están marcados «Pagado», por su fecha de cierre o su
+        «Hasta». ``_ne_reembolsos`` dice de cada uno si el reembolso lo anula (entonces detiene)."""
+        self.ensure_one()
+        Recibo = self.env['hr.payslip'].sudo()
+        dominio = [('company_id', '=', self.company_id.id), ('employee_id', '=', self.employee_id.id), ('state', 'in', ('done', 'paid'))]
+        del_pago = Recibo
+        for reembolso in Recibo.search(dominio + [('credit_note', '=', True)]):
+            del_pago |= Recibo.search(reembolso._ne_rete_mismo_pago() + dominio + [('credit_note', '=', False), ('l10n_co_ne_is_adjustment', '=', False)])
+
+        def en_el_mes(recibo):
+            fechas = recibo._ne_pagos_vigentes() or ([recibo.paid_date or recibo.date_to] if recibo.state == 'paid' else [])
+            return self.period in {fecha.replace(day=1) for fecha in fechas}
+        return del_pago.filtered(en_el_mes)
 
     def _ne_con_sus_padres(self):
         """Este documento y los de arriba, subiendo por ``parent_id`` (con guarda de ciclos)."""
@@ -898,6 +1383,21 @@ class L10nCoNeDocumento(models.Model):
         self.ensure_one()
         return bool(self.is_adjustment and self.adjustment_type == '2')
 
+    def _ne_texto_nota_sin_pago(self):
+        """Q-36 (decisión del TL): en una nota «Reemplazar» que todavía se puede generar, el motivo de cada recibo de la cadena sin fecha de pago (con cualquiera de las dos fuentes) y cómo sale de la nota el que no se pagará; vacío si no hay ninguno."""
+        self.ensure_one()
+        if not (self.is_adjustment and not self._ne_es_nota_eliminar() and self._ne_estado_ante_dian() in (False, 'invoice_rejected') and self.company_id.l10n_co_ne_fuente_fecha_pago):
+            return ''
+        motivos = []
+        for recibo in self.sudo()._ne_recibos_para_xml().sorted('date_to'):      # solo lectura (las fechas pueden salir de asientos que quien opera la nómina no ve)
+            try:
+                recibo._ne_fechas_pago()
+            except UserError as error:
+                motivos.append(error.args[0])
+        if not motivos:
+            return ''
+        return _('%s Un recibo que no se va a pagar sale de la nota al cancelarlo; el que se pague en otro mes sale solo cuando tenga su fecha de pago.', ' '.join(motivos))
+
     # ──────────────────────────────────────────────────────────────────
     # Pagos vigentes (clase A, .335): ningún XML se genera ni se envía con un pago anulado
     # ──────────────────────────────────────────────────────────────────
@@ -905,13 +1405,18 @@ class L10nCoNeDocumento(models.Model):
         """La ÚNICA comprobación, usada por «Generar XML» y por las precondiciones de envío (al encolar y en el cron): cada recibo del XML sigue confirmado o pagado y su primera fecha de pago, según la fuente
         de la compañía, cae en el mes del documento. Con ``contra_el_xml`` (envío), además cada ``FechaPago`` del XML ya generado sigue siendo una fecha de pago de esos recibos. «Eliminar» no lleva pagos."""
         self.ensure_one()
+        self._ne_exigir_recibos_libres()          # Q-111: va aquí para que un reintento la corra DESPUÉS de consultar por CUNE
         if self._ne_es_nota_eliminar():
             return
         recibos = self._ne_recibos_para_xml().sudo().sorted('date_to')
-        problemas, vigentes = [], set()
+        anulados, dudas = (recibos | self._ne_reembolsados_pagados_del_mes())._ne_reembolsos()          # .341: también el que se pagó DESPUÉS de armar el XML sin él
+        problemas, vigentes = list(dudas), set()
         for recibo in recibos:
             if recibo.state not in ('done', 'paid'):
                 problemas.append(_('El recibo "%s" ya no está confirmado ni pagado.', recibo.display_name))
+                continue
+            if recibo in anulados:
+                problemas.append(_('El recibo "%s" fue anulado por un reembolso confirmado.', recibo.display_name))
                 continue
             try:
                 fechas = recibo._ne_fechas_pago()
@@ -930,13 +1435,44 @@ class L10nCoNeDocumento(models.Model):
                 if en_el_xml - vigentes:
                     problemas.append(_('El XML generado lleva un pago del %(fechas)s que ya no es el de sus recibos (%(recibos)s).',
                                        fechas=', '.join(sorted(en_el_xml - vigentes)), recibos=', '.join(recibos.mapped('display_name'))))
+        # .341: un XML que nunca viajó solo sale (y solo se genera) si lleva lo que hoy se compondría; los totales, con la misma función que lo arma.
+        hoy = None
+        if not problemas and not self.incierto and (not self._ne_estado_ante_dian() or self._ne_rechazado_por_regenerar()):
+            hoy = self.sudo()._ne_composicion_de_hoy()          # solo lectura, como la comprobación de los pagos de arriba: sin exigir permiso contable
+        if hoy is not None and hoy != self.payslip_ids:
+            problemas.append(_('Hoy el documento llevaría otros recibos (%s).', self._ne_texto_de_la_diferencia(hoy)))
+        elif hoy is not None and contra_el_xml:
+            try:
+                en_el_xml = ne_xml_utils.totales_de_xml(base64.b64decode(self.xml_attachment_id.datas))
+                distintos = False
+                if any(valor is not None for valor in en_el_xml):          # se compara lo que el XML declara
+                    totales = self.sudo()._collect_documento_data()['totales']          # solo se usan los dos totales
+                    distintos = any(valor is None or abs(valor - float(totales[clave])) > 0.005 for valor, clave in zip(en_el_xml, ('DevengadosTotal', 'DeduccionesTotal')))
+            except Exception as error:      # sin poder compararlo no se envía
+                problemas.append(_('No se puede comprobar que el XML generado corresponda a los recibos de hoy: %s', error))
+            else:
+                if distintos:
+                    problemas.append(_('Los totales del XML generado ya no son los de los recibos de hoy.'))
+        # .340: la nota deriva sus recibos de la cadena y deja fuera los anulados; un XML armado ANTES del reembolso todavía los lleva. Solo si la cadena tiene anulados se comparan los totales.
+        if contra_el_xml and not problemas and self.is_adjustment and self._ne_con_sus_padres().payslip_ids._ne_reembolsos()[0]:
+            try:
+                datos = [recibo._collect_payslip_data() for recibo in recibos]
+                en_el_xml = ne_xml_utils.totales_de_xml(base64.b64decode(self.xml_attachment_id.datas))
+                actuales = [sum(float(d.get(clave) or 0.0) for d in datos) for clave in ('devengados_total', 'deducciones_total')]
+                distintos = any(valor is None or abs(valor - actual) > 0.01 for valor, actual in zip(en_el_xml, actuales))
+            except Exception as error:      # sin poder compararlo no se envía
+                problemas.append(_('No se puede comprobar que el XML generado corresponda a los recibos vigentes: %s', error))
+            else:
+                if distintos:
+                    problemas.append(_('Los totales del XML generado no son los de los recibos vigentes de la nota (%(recibos)s): lleva un recibo anulado por un reembolso.',
+                                       recibos=', '.join(recibos.mapped('display_name'))))
         if not problemas:
             return
         if self.state == 'invoice_sending_failed':
             que_hacer = _('Tuvo un envío fallido y su XML pudo haber llegado a la DIAN: no se regenera. Consulte su estado por CUNE; si la DIAN lo aceptó, corríjalo con una nota de ajuste. Solo se reintenta '
                           'cuando el pago vuelva a estar registrado como viaja en el XML.')
         elif self.is_adjustment:
-            que_hacer = _('Vuelva a preparar el mes del empleado y genere el XML otra vez. Un recibo que no se pagará en ese mes sale de la nota al cancelarlo.')
+            que_hacer = _('Vuelva a preparar el mes del empleado («Enviar y Procesar» desde sus recibos) y genere el XML otra vez. Un recibo que no se va a pagar sale de la nota al cancelarlo.')
         else:
             que_hacer = _('Vuelva a preparar el mes del empleado («Enviar y Procesar» desde sus recibos) y genere el XML otra vez.')
         raise UserError(_('El documento "%(doc)s" no se puede generar ni enviar: %(problemas)s %(que_hacer)s', doc=self.display_name, problemas=' '.join(problemas), que_hacer=que_hacer))
@@ -949,12 +1485,12 @@ class L10nCoNeDocumento(models.Model):
         for recibo in recibos.sudo():
             propio = recibo.l10n_co_ne_documento_id
             for doc in propio._ne_cadena():
-                if doc.legacy or doc.eliminado or doc._ne_es_nota_eliminar() or doc.state not in (False, 'invoice_sending_failed') or propio not in doc._ne_con_sus_padres():
+                if doc.legacy or doc.eliminado or doc._ne_es_nota_eliminar() or doc._ne_estado_ante_dian() not in (False, 'invoice_sending_failed') or propio not in doc._ne_con_sus_padres():
                     continue
                 if (doc.sending_data or {}).get('en_curso'):
                     raise UserError(_('No se puede cambiar el pago del recibo "%(recibo)s": el documento "%(doc)s" que lo lleva se está enviando a la DIAN en este momento. Espere el resultado e inténtelo otra vez.',
                                       recibo=recibo.display_name, doc=doc.display_name))
-                if doc.state or doc.incierto:
+                if doc._ne_estado_ante_dian() or doc.incierto:
                     if doc.is_being_sent:
                         # Se escribe la fila: si la cola está enviando a la vez, la base detecta el cruce en lugar de que el envío no se entere.
                         doc.sending_data = dict(doc.sending_data, pago_perdido=fields.Datetime.to_string(fields.Datetime.now()))
@@ -996,25 +1532,31 @@ class L10nCoNeDocumento(models.Model):
         return nota_ajuste.predecesor(padre.consecutive, padre.cune, fecha)
 
     def _ne_periodo(self, contrato):
-        """Bloque ``Periodo`` del documento mensual (D3): liquidación desde max(1.º del mes, ingreso) hasta el retiro
-        si el contrato terminó ese mes, o el fin de mes si sigue vigente. TiempoLaborado 360/30 con el día de
-        ingreso incluido (D19, Anexo §8.3.1)."""
+        """Bloque ``Periodo`` del documento mensual (D3): liquidación desde max(1.º del mes, ingreso) hasta el fin del
+        contrato si termina antes del fin de mes, o hasta el fin de mes. Si el contrato terminó ANTES del mes del
+        documento (último pago o liquidación al mes siguiente), el periodo es el del mes en que terminó: nunca el
+        inicio queda después del fin. FechaRetiro sale solo de las liquidaciones del documento (``_ne_fecha_retiro``).
+        TiempoLaborado 360/30 con el día de ingreso incluido (D19, Anexo §8.3.1)."""
         self.ensure_one()
         primero = self.period
         ultimo = (primero.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
         inicio = max(primero, contrato.date_start) if contrato.date_start else primero
         fin = min(ultimo, contrato.date_end) if contrato.date_end else ultimo
         # H-F3-04, regla PROVISIONAL aprobada por el TL (23-nov, Q4; NO VERIFICADA con la DIAN, doc 95 §4.2): con el mes partido en segmentos, el periodo de liquidación de cada documento es el
-        # primer y el último día cubiertos por SUS recibos, recortados al mes y al contrato. FechaIngreso, FechaRetiro y TiempoLaborado siguen como siempre. Con un solo segmento no cambia nada.
+        # primer y el último día cubiertos por SUS recibos, recortados al mes y al contrato. FechaIngreso y TiempoLaborado siguen como siempre. Con un solo segmento no cambia nada.
+        desde = [contrato.date_start]
         if len(self._ne_segmentar(self.company_id, self._ne_recibos_del_mes(self.company_id, self.employee_id, self.period))) > 1:
             cubiertos = self._ne_recibos_para_xml()
             if cubiertos:
-                inicio = max(inicio, min(cubiertos.mapped('date_from')))
+                desde.append(min(cubiertos.mapped('date_from')))
+                inicio = max(inicio, desde[-1])
                 fin = min(fin, max(cubiertos.mapped('date_to')))
+        if inicio > fin:    # lo liquidado terminó antes del mes del documento: del 1.º del mes en que termina (o del ingreso / primer día cubierto, si es posterior) a ese fin
+            inicio = max([fin.replace(day=1)] + [dia for dia in desde if dia])
         ahora = _dt.now(pytz.timezone('America/Bogota'))
         return {
             'FechaIngreso': str(contrato.date_start) if contrato.date_start else '',
-            'FechaRetiro': str(contrato.date_end) if contrato.date_end else '',
+            'FechaRetiro': self._ne_recibos_para_xml()._ne_fecha_retiro(),
             'FechaLiquidacionInicio': str(inicio),
             'FechaLiquidacionFin': str(fin),
             'TiempoLaborado': str(dian_utils.compute_worked_time_360(contrato.date_start, fin, inclusive=True)),
@@ -1034,11 +1576,21 @@ class L10nCoNeDocumento(models.Model):
         if self._ne_es_nota_eliminar():
             fechas = [str(self.period)]          # <Eliminar> no lleva FechasPagos; la fusión solo exige que haya una: un pago anulado no impide eliminar
         else:
-            fechas = sorted({str(f) for slip in recibos for f in slip._ne_fechas_pago()})
+            try:
+                fechas = sorted({str(f) for slip in recibos for f in slip._ne_fechas_pago()})
+            except UserError:
+                sin_pago = self._ne_texto_nota_sin_pago()      # Q-36: en una nota se dice además cómo sale de ella
+                if not sin_pago:
+                    raise
+                raise UserError(sin_pago) from None
+        # Q-77: «PeriodoNomina» sale del calendario de pago del MISMO contrato que da el «Periodo»; la nota «Eliminar» no lo lleva.
+        periodo_nomina = False if self._ne_es_nota_eliminar() else contrato._ne_periodo_nomina()
+        if not periodo_nomina and not self._ne_es_nota_eliminar():
+            raise UserError(contrato._ne_texto_sin_programar_pago(self.employee_id))
         datos_recibos = [slip._collect_payslip_data() for slip in recibos]
         try:
             datos = documento_merge.fusionar_documento(
-                datos_recibos, fechas, self._ne_periodo(contrato), periodo_nomina='5')
+                datos_recibos, fechas, self._ne_periodo(contrato), periodo_nomina)
         except documento_merge.ErrorFusion as error:
             raise UserError(_(
                 'No se pueden fusionar los recibos del mes de %(empleado)s (%(mes)s): %(error)s%(ayuda)s',
@@ -1049,6 +1601,8 @@ class L10nCoNeDocumento(models.Model):
         descuadres = documento_merge.conciliar_fusion(datos_recibos, datos)
         if descuadres:
             raise UserError(_('La fusión de los recibos no cuadra: %s', ' '.join(descuadres)))
+        if not self._ne_es_nota_eliminar():
+            recibos._ne_completar_basico(datos)     # mes sin sueldo: «Basico» obligatorio con 0 días y 0.00, o error claro
         company = self.company_id
         numero = self.consecutive or consecutivo or ''
         prefijo = self._ne_prefijo()
@@ -1172,9 +1726,9 @@ class L10nCoNeDocumento(models.Model):
             except UserError as error:
                 diferencias.append({'recibo': recibo, 'dev': 0.0, 'ded': 0.0, 'neto': 0.0, 'motivo': str(error)})
                 continue
-            dev = desglose['devengado'] - dev_xml
+            dev = desglose['devengado'] - desglose['anterior'] - dev_xml          # Q-134
             ded = desglose['deducciones'] - ded_xml
-            neto = desglose['neto'] - (dev_xml - ded_xml)
+            neto = desglose['neto'] + desglose['consignado'] - desglose['anterior'] - (dev_xml - ded_xml)          # Q-78: van en el XML y no en el neto; Q-134: van en el neto y no en este XML
             if max(abs(dev), abs(ded), abs(neto)) >= self._NE_UMBRAL_CONCILIACION:
                 diferencias.append({'recibo': recibo, 'dev': dev, 'ded': ded, 'neto': neto, 'motivo': False})
         return diferencias
@@ -1214,23 +1768,30 @@ class L10nCoNeDocumento(models.Model):
         self.ensure_one()
         return self.company_id._ne_tomar_consecutivo(self.is_adjustment)
 
+    def _ne_intentos_reales(self):
+        """Los intentos que sí fueron un envío a la DIAN (sin las validaciones en demo)."""
+        self.ensure_one()
+        return self.intento_ids.filtered(lambda i: i.state != 'invoice_demo')
+
     def _ne_envios_sin_rechazo(self):
         """El último envío de cada CUNE que NO terminó rechazado (pendiente, fallido o aceptado): con alguno no se genera otro XML. Un envío fallido seguido del rechazo del MISMO CUNE ya tiene veredicto."""
         self.ensure_one()
-        ultimos = {intento.identifier: intento for intento in self.intento_ids.sorted(lambda i: (i.datetime or _dt.min, i.id))}
+        ultimos = {intento.identifier: intento for intento in self._ne_intentos_reales().sorted(lambda i: (i.datetime or _dt.min, i.id))}
         return [intento for intento in ultimos.values() if intento.state != 'invoice_rejected']
 
     def _ne_numero_se_conserva(self, prefijo):
         """¿El XML que se va a generar lleva el consecutivo que el documento ya tiene? David, 27-nov-2026 (anula D-a del doc 53 §23.15): el número solo se consume cuando la DIAN lo acepta. Se conserva si nunca
-        viajó, o si TODOS sus envíos con ese número fueron rechazados, ninguno recibió la regla 90 y no viajó en otro documento de la compañía. NO VERIFICADO que la DIAN admita repetirlo (Anexo V1.0,
+        viajó, o si el ÚLTIMO envío de cada CUNE con ese número fue un rechazo (un fallo de conexión seguido del rechazo del MISMO CUNE ya tiene veredicto; un fallo posterior al rechazo, o de otro CUNE, no),
+        ningún envío con ese número fue aceptado, ninguno recibió la regla 90 y no viajó en otro documento de la compañía. NO VERIFICADO que la DIAN admita repetirlo (Anexo V1.0,
         regla 90: «Solo se podrá transmitir una única vez el Número»): si contesta 90, ver ``_ne_dejar_por_conciliar``."""
         self.ensure_one()
         if not self.consecutive or not self.consecutive.startswith(prefijo):
             return False
-        envios = self.intento_ids.filtered(lambda i: i.numero == self.consecutive)
+        envios = self._ne_intentos_reales().filtered(lambda i: i.numero == self.consecutive)
         if not envios:
             return True
-        return (all(i.state == 'invoice_rejected' and not i._ne_recibio_regla_90() for i in envios)
+        ultimos = {intento.identifier: intento for intento in envios.sorted(lambda i: (i.datetime or _dt.min, i.id))}
+        return (all(i.state == 'invoice_rejected' for i in ultimos.values()) and not any(i.state == 'invoice_accepted' or i._ne_recibio_regla_90() for i in envios)
                 and not self.company_id._ne_numero_en_otro(self.consecutive, documento=self))
 
     def action_generar_xml(self):
@@ -1242,7 +1803,7 @@ class L10nCoNeDocumento(models.Model):
         self.ensure_one()
         # Se genera si nunca se envió, o si cada XML enviado terminó rechazado: se corrige y se regenera en el MISMO documento, con CUNE nuevo (el número, según ``_ne_numero_se_conserva``). Aceptado,
         # pendiente, incierto, eliminado o con un fallo de envío sin veredicto (se reintenta con el mismo XML) no se regeneran.
-        if self.incierto or self.eliminado or not (self.state in (False, 'invoice_rejected') and not self._ne_envios_sin_rechazo()):
+        if self.incierto or self.eliminado or not (self._ne_estado_ante_dian() in (False, 'invoice_rejected') and not self._ne_envios_sin_rechazo()):
             raise UserError(_(
                 'El XML solo se genera para un documento en estado "Borrador", "Listo" o "Rechazado" que no se '
                 'haya enviado con éxito (hoy: %s).',
@@ -1260,7 +1821,7 @@ class L10nCoNeDocumento(models.Model):
         datos = self._collect_documento_data()
         xml_bytes = self._ne_construir_xml(datos)
         cune = self._ne_calcular_cune(datos)
-        if cune in self.intento_ids.mapped('identifier'):      # los envíos se distinguen SOLO por el CUNE (el número puede repetirse)
+        if cune in self._ne_intentos_reales().mapped('identifier'):      # los envíos se distinguen SOLO por el CUNE (el número puede repetirse)
             raise UserError(_('El XML nuevo del documento "%s" tendría el mismo CUNE que uno ya enviado: genérelo otra vez en unos segundos.', self.display_name))
         xml_bytes = ne_xml_utils.insertar_cune_y_qr(xml_bytes, cune, company._ne_dian_qr_host())
         llave, cert_pem, cert_der, cert_obj, cadena = xml_signer.load_from_certificate(company._get_ne_certificate())
@@ -1268,7 +1829,8 @@ class L10nCoNeDocumento(models.Model):
             xml_bytes=xml_bytes, private_key=llave, cert_pem=cert_pem, cert_der=cert_der, cert_obj=cert_obj,
             cert_chain=cadena)
         nit = (company.vat or 'SIN_NIT').replace('-', '').strip()
-        self.cune = cune
+        recibos_del_xml = self._ne_recibos_para_xml()          # Q-111: antes de escribir el CUNE nuevo
+        self.write({'cune': cune, 'xml_recibo_ids': [(6, 0, recibos_del_xml.ids)]})
         self.xml_attachment_id = self.env['ir.attachment'].create({
             'name': 'ne_%s_%s.xml' % (nit, self.consecutive), 'type': 'binary', 'datas': base64.b64encode(firmado),
             'res_model': self._name, 'res_id': self.id, 'mimetype': 'application/xml'})
@@ -1347,10 +1909,11 @@ class L10nCoNeDocumento(models.Model):
                               doc=self.display_name, estado=nombre_estado))
         if self.state == 'invoice_rejected':
             raise UserError(_(
-                'La DIAN rechazó el XML vigente del documento "%s". Corrija los datos y genere el XML otra vez: '
-                'el mismo XML no se reenvía.', self.display_name))
+                'La DIAN rechazó el XML vigente del documento "%s". Corrija los datos y use «Enviar y Procesar», '
+                'que genera el XML otra vez: el mismo XML no se reenvía.', self.display_name))
         if self.etapa != 'ready' or not (self.cune and self.consecutive and self.xml_attachment_id):
-            raise UserError(_('Genere el XML del documento "%s" antes de enviarlo.', self.display_name))
+            falta = _('Genere el XML del documento "%s" antes de enviarlo.', self.display_name)
+            raise UserError(' '.join(filter(None, [falta, self._ne_texto_nota_sin_pago()])))
         if comprobar_pagos:
             self._ne_exigir_pagos_vigentes(contra_el_xml=True)
         # .304 (doc 77, A): el número de este documento no pudo haber viajado ya en otro (p. ej. tras restaurar o mover la secuencia).
@@ -1415,12 +1978,13 @@ class L10nCoNeDocumento(models.Model):
         ya_procesado = False
         if company.l10n_co_ne_demo_mode:
             # Modo Demo: validación local, sin transmitir (mismo criterio que el ciclo por recibo).
-            estado, zip_key = 'invoice_accepted', ''
+            estado, zip_key = 'invoice_demo', ''          # Q-44: nunca «Aceptado» sin la DIAN
             message_json = {
                 'is_valid': True, 'status_code': '00', 'detail': '', 'errors': [], 'transport': False, 'fault': [],
                 'status': _('Validado localmente en Modo Demo (sin transmisión real a la DIAN).')}
         else:
-            llave, cert_pem, _der, _cert_obj, _cadena = xml_signer.load_from_certificate(company._get_ne_certificate())
+            llave, cert_pem, _der, _cert_obj, cadena = xml_signer.load_from_certificate(company._get_ne_certificate())
+            company._ne_exigir_cadena_completa(cadena)          # Q-147
             endpoint = company._ne_dian_endpoint()
             respuesta = soap_client.send_nomina_sync(
                 xml_bytes=xml, filename=filename, private_key=llave, cert_pem=cert_pem, endpoint=endpoint,
@@ -1516,6 +2080,7 @@ class L10nCoNeDocumento(models.Model):
         """Lo que sigue a un veredicto de la DIAN (envío síncrono, reconsulta o consulta por CUNE): aplicar la eliminación
         de una nota y, si se pidió, entregar la representación al empleado."""
         self._ne_aplicar_eliminacion()
+        self._ne_avisar_composicion()
         self._ne_entregar_representacion_si_acepta()
 
     def _ne_entregar_representacion_si_acepta(self):
@@ -1806,7 +2371,7 @@ class L10nCoNeDocumento(models.Model):
                                                     'podrá enviarse otra vez con el mismo XML.'), message_type='comment', subtype_xmlid='mail.mt_note')
                             contar('incierto')
                     else:
-                        contar({'invoice_accepted': 'aceptado', 'invoice_rejected': 'rechazado'}.get(
+                        contar({'invoice_accepted': 'aceptado', 'invoice_rejected': 'rechazado', 'invoice_demo': 'validado en demo'}.get(
                             intento.state, 'pendiente'))
                 self._ne_commit()
         # Avisos al autor y limpieza de los errores locales ya notificados.
@@ -1833,7 +2398,7 @@ class L10nCoNeDocumento(models.Model):
         if self.eliminado:
             raise UserError(_('El documento "%s" ya fue eliminado por una nota de ajuste.', self.display_name))
         intento = self._ultimo_intento()
-        if not intento:
+        if not intento or intento.state == 'invoice_demo':
             raise UserError(_('El documento "%s" no se ha enviado a la DIAN: no hay nada que consultar.',
                               self.display_name))
         if intento.state in ('invoice_accepted', 'invoice_rejected'):
@@ -2036,7 +2601,7 @@ class L10nCoNeDocumento(models.Model):
     def _ne_numero_viajo_con_otro_cune(self, intento):
         """True si el número de ``intento`` viajó en este documento con otro CUNE (un número vuelto a usar)."""
         self.ensure_one()
-        return any(i.numero == intento.numero and i.identifier != intento.identifier for i in self.intento_ids)
+        return any(i.numero == intento.numero and i.identifier != intento.identifier for i in self._ne_intentos_reales())
 
     def _ne_liberar_no_conocido(self, ultimo, respuesta, exchange):
         """H-DIAN-03: la DIAN contestó que no conoce el CUNE de un documento incierto: queda «Envío fallido» con su MISMO XML, consecutivo y CUNE, y puede enviarse otra vez."""

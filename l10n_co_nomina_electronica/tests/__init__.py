@@ -43,6 +43,8 @@ from . import test_terceros_entidades
 from . import test_terceros_deducciones_contrato
 from . import test_libranzas_tope
 from . import test_asiento_tercero
+from . import test_asiento_por_tercero
+from . import test_asiento_importes_fijos
 from . import test_embargos_refactor
 from . import test_embargo_nombre_linea
 from . import test_formatos_de_mensajes
@@ -63,6 +65,7 @@ from . import test_pila_planilla
 from . import test_pila_horas_laboradas
 from . import test_pila_ubicacion_laboral
 from . import test_pila_cotizantes
+from . import test_exoneracion_114_1
 from . import test_ne_consecutivo_sin_huecos
 from . import test_habilitacion_permisos
 from . import test_nombres_empleado
@@ -141,6 +144,10 @@ from . import test_documento_modelo
 from . import test_fecha_pago
 from . import test_documento_preparar
 from . import test_documento_xml
+from . import test_documento_reembolsos
+from . import test_reembolso_botones
+from . import test_reembolso_pagado
+from . import test_pantallas_lote1
 from . import test_documento_generar
 from . import test_documento_generar_real
 from . import test_dian_respuesta
@@ -171,6 +178,7 @@ from . import test_neto_redondeo
 from . import test_exchange_nombre_descarga
 from . import test_salario_mes
 from . import test_pagar_neto
+from . import test_pagar_efectivo
 from . import test_result_rules_lectura
 from . import test_neto_entradas_multiples
 from . import test_colilla_dias_pagados
@@ -203,3 +211,28 @@ from . import test_lote_volver_a_borrador       # .333
 from . import test_retefuente_fecha_del_mes       # F2 (.334)
 from . import test_pago_anulado       # .335 clase A
 from . import test_pago_anulado_documento     # .335 clase A (QA P5, P9, N4 y N5)
+from . import test_recibo_reportado       # Q-111 (.347)
+from . import test_novedad_ausencia       # Q-112 (.348)
+from . import test_prima_variable          # CC-12 (.350)
+from . import test_correo_colilla          # Q-72 (.351)
+from . import test_retencion_prima_retiro   # Q-127 y Q-125 (.354)
+from . import test_medios_de_pago          # Q-120 (.356)
+from . import test_cesantias_anuales      # Q-78 (.358)
+from . import test_asiento_conservado      # Q-118 (.361)
+from . import test_ausencia_aplazada        # Q-124 (.362)
+from . import test_cesantias_pendientes     # Q-134 (.363)
+from . import test_intereses_cesantias_pagados
+from . import test_prima_tramos
+from . import test_cierre_mes
+from . import test_libranza_deshacer
+from . import test_pila_redondeo
+from . import test_embargo_saldo
+from . import test_certificacion_y_ambiente
+from . import test_demo_no_es_aceptado
+from . import test_numeracion_habilitacion          # Q-114
+from . import test_secuencias_al_instalar          # Q-114
+from . import test_cadena_de_firma          # Q-147
+from . import test_liquidacion_datos_externos
+from . import test_retiro_pila_ugpp          # Q-123
+from . import test_vacaciones_variable          # Q-116
+from . import test_liquidacion_aportes       # CC-06 + Q-08

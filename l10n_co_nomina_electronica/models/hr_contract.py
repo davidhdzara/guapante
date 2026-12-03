@@ -25,6 +25,21 @@ class HrContract(models.Model):
 
     _inherit = 'hr.contract'
 
+    # Anexo Técnico V1.0, tabla 5.5.1 «Periodo de Nómina»: 1 semanal, 2 decenal, 3 catorcenal, 4 quincenal, 5 mensual, 6 otro. El calendario de Odoo no tiene decenal.
+    _NE_PERIODO_NOMINA_POR_CALENDARIO = {'weekly': '1', 'bi-weekly': '3', 'semi-monthly': '4', 'monthly': '5'}
+
+    def _ne_periodo_nomina(self):
+        """«PeriodoNomina» del XML (Q-17 y Q-77): sale del calendario de pago del contrato (o, sin él, del de su tipo de estructura), no de los días pagados: un ingreso a mitad de mes o la segunda quincena de febrero no
+        cambian la periodicidad. Cualquier otro calendario es «Otro». False si no hay ninguno. La usan el XML por recibo y el documento mensual."""
+        self.ensure_one()
+        calendario = self.schedule_pay or self.structure_type_id.default_schedule_pay
+        return bool(calendario) and self._NE_PERIODO_NOMINA_POR_CALENDARIO.get(calendario, '6')
+
+    def _ne_texto_sin_programar_pago(self, empleado):
+        self.ensure_one()
+        return _('No se puede generar el XML de %(empleado)s: ni su contrato "%(contrato)s" ni el tipo de estructura tienen «Programar pago», y de ahí sale el '
+                 '«Periodo de Nómina». Elíjalo en el contrato o en Nómina > Configuración > Tipos de estructura.', empleado=empleado.name, contrato=self.name)
+
     # ──────────────────────────────────────────────────────────────────
     # Tipo de Contrato (codificación DIAN)
     # ──────────────────────────────────────────────────────────────────
@@ -167,9 +182,10 @@ class HrContract(models.Model):
             nuevo = (vals.get('l10n_co_pila_tipo_cotizante', actual[0]) or '', vals.get('l10n_co_ne_contract_type', actual[1]) or '')
             if nuevo == actual:
                 continue
-            if not Recibo._ne_regimen_de(nuevo[0], nuevo[1], fields.Date.context_today(contrato), contrato.employee_id.name)['causa_prestaciones']:
-                continue
-            for recibo in Recibo.search([('contract_id', '=', contrato.id), ('state', 'in', ('done', 'paid'))]):
+            hoy = fields.Date.context_today(contrato)
+            regimen = Recibo._ne_regimen_de(nuevo[0], nuevo[1], hoy, contrato.employee_id.name)
+            confirmados = Recibo.search([('contract_id', '=', contrato.id), ('state', 'in', ('done', 'paid'))])
+            for recibo in confirmados if regimen['causa_prestaciones'] else Recibo:
                 anterior = recibo._ne_regimen_cotizante()
                 if anterior['es_aprendiz'] and not anterior['causa_prestaciones']:
                     raise UserError(_(
@@ -177,6 +193,14 @@ class HrContract(models.Model):
                         '(práctica, formación dual o empleado): la antigüedad para prima, cesantías y vacaciones sale de la fecha de inicio del contrato y contaría esa etapa (Decreto 223 de 2026, art. '
                         '2.2.6.3.3.6, parágrafo 3). Cierre este contrato y cree un contrato nuevo, con su fecha de inicio y el sueldo que le corresponde (en la práctica, el apoyo de esa etapa).',
                         contrato=contrato.name, empleado=contrato.employee_id.name, recibo=recibo.name))
+            # El contrato de aprendizaje es de naturaleza propia (CST art. 81): ni pasa a ser otro ni otro pasa a serlo con recibos confirmados. Completar un dato vacío no es cambiar.
+            if not confirmados or not any(antes and antes != despues for antes, despues in zip(actual, nuevo)):
+                continue
+            if Recibo._ne_regimen_de(actual[0], actual[1], hoy, contrato.employee_id.name)['es_aprendiz'] != regimen['es_aprendiz']:
+                raise UserError(_(
+                    'El contrato «%(contrato)s» de %(empleado)s tiene recibos confirmados (por ejemplo «%(recibo)s») y el cambio lo convierte en un contrato de aprendizaje o deja de serlo. El aprendizaje es un '
+                    'contrato de naturaleza propia (CST art. 81, modificado por la Ley 2466 de 2025, art. 21): cierre este contrato y cree un contrato nuevo desde la fecha del cambio.',
+                    contrato=contrato.name, empleado=contrato.employee_id.name, recibo=confirmados[0].name))
 
     def _ne_validar_tipo_con_recibos(self, vals):
         """H-F3-04 (doc 117): la nómina electrónica y la PILA leen el tipo y el subtipo de cotizante del contrato de cada recibo, así que no se reescriben en un
@@ -240,11 +264,14 @@ class HrContract(models.Model):
                     contrato=contrato.name, empleado=contrato.employee_id.name,
                     faltan=', '.join(faltan)))
 
+    def _ne_clase_riesgo_o_falso(self):
+        return self.l10n_co_pila_clase_riesgo or self.company_id.l10n_co_pila_clase_riesgo
+
     def _ne_clase_riesgo(self):
         """Clase de riesgo ARL efectiva: la del contrato y, si no tiene, la general de la
         empresa. Única fuente para el aporte ARL y para PILA. Sin ninguna: UserError."""
         self.ensure_one()
-        clase = self.l10n_co_pila_clase_riesgo or self.company_id.l10n_co_pila_clase_riesgo
+        clase = self._ne_clase_riesgo_o_falso()
         if not clase:
             raise UserError(_(
                 'No hay Clase de Riesgo ARL para el contrato de %(employee)s: ni el contrato '

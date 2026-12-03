@@ -17,8 +17,31 @@ Referencia: Anexo Técnico V1.0, secciones 6.2.12 (Devengados) y 6.2.13
 (Deducciones).
 """
 
+import re
+
 from odoo import _, api, fields, models
 from odoo.exceptions import AccessError, ValidationError
+
+# Q-45: de dónde sale el tercero de una línea del asiento de nómina (las dos columnas de «Cuentas Contables» usan esta lista).
+_NE_ORIGENES_DE_TERCERO = [
+    ('employee', 'El empleado'),
+    ('employee_eps', 'EPS del empleado'),
+    ('employee_afp', 'AFP del empleado'),
+    ('employee_ccf', 'Caja de compensación del empleado'),
+    ('employee_cesantias', 'Fondo de cesantías del empleado'),
+    ('liquidation_cesantias', 'Fondo de las cesantías anteriores que paga la liquidación'),
+    ('company_arl', 'ARL de la compañía'),
+    ('company_sena', 'SENA de la compañía'),
+    ('company_icbf', 'ICBF de la compañía'),
+    ('company_dian', 'DIAN (compañía)'),
+    ('contract_sindicato', 'Sindicato del contrato'),
+    ('contract_afc', 'Entidad AFC del contrato'),
+    ('contract_pension_voluntaria', 'Fondo de pensión voluntaria del contrato'),
+    ('contract_plan_complementario', 'Plan complementario del contrato'),
+    ('contract_cooperativa', 'Cooperativa del contrato'),
+    ('contract_educacion', 'Entidad de educación del contrato'),
+    ('distribution', 'Reparto por asignación salarial (embargos, libranzas)'),
+]
 
 # ──────────────────────────────────────────────────────────────────────────
 # Constantes: conceptos de deducción según el XML DIAN
@@ -187,26 +210,16 @@ class HrSalaryRule(models.Model):
     # Tercero del asiento contable (contacto al que se paga lo causado)
     # ──────────────────────────────────────────────────────────────────
     l10n_co_tercero_origen = fields.Selection(
-        selection=[
-            ('employee_eps', 'EPS del empleado'),
-            ('employee_afp', 'AFP del empleado'),
-            ('employee_ccf', 'Caja de compensación del empleado'),
-            ('company_arl', 'ARL de la compañía'),
-            ('company_sena', 'SENA de la compañía'),
-            ('company_icbf', 'ICBF de la compañía'),
-            ('company_dian', 'DIAN (compañía)'),
-            ('contract_sindicato', 'Sindicato del contrato'),
-            ('contract_afc', 'Entidad AFC del contrato'),
-            ('contract_pension_voluntaria', 'Fondo de pensión voluntaria del contrato'),
-            ('contract_plan_complementario', 'Plan complementario del contrato'),
-            ('contract_cooperativa', 'Cooperativa del contrato'),
-            ('contract_educacion', 'Entidad de educación del contrato'),
-            ('distribution', 'Reparto por asignación salarial (embargos, libranzas)'),
-        ],
-        string='Tercero del Asiento',
-        help='De dónde sale el contacto (partner) de la línea del asiento '
-             'contable en la cuenta por pagar de esta regla. Vacío: la línea '
-             'se genera sin tercero.',
+        selection=_NE_ORIGENES_DE_TERCERO,
+        string='Tercero de la cuenta por pagar',
+        help='De dónde sale el contacto (tercero) de la línea del asiento en la cuenta que se acredita (en un devengo o aporte, la cuenta de crédito de la regla; en '
+             'un descuento, cuyo valor es negativo, la cuenta de débito de la regla) o, si la regla solo tiene una cuenta, en esa. Vacío: la línea se genera sin tercero.',
+    )
+    l10n_co_tercero_origen_debito = fields.Selection(
+        selection=_NE_ORIGENES_DE_TERCERO,
+        string='Tercero de la cuenta débito',
+        help='Solo cuando la regla tiene cuenta de débito y de crédito: contacto de la línea de la cuenta que se debita (en un devengo o aporte, la cuenta de débito '
+             'de la regla: el gasto o la provisión; en un descuento, la cuenta de crédito de la regla: lo que se le retiene al empleado). Vacío: esa línea se genera sin tercero.',
     )
 
     l10n_co_pila_origen_no_salarial = fields.Selection(
@@ -273,23 +286,52 @@ class HrSalaryRule(models.Model):
              'extras y el trabajo en días de descanso obligatorio (dominicales y festivos), y el auxilio de transporte (no es salario para las vacaciones). El recargo nocturno '
              'ordinario sí entra. Solo el administrador del sistema puede marcarla o desmarcarla. Esta marca se siembra desde el XML del módulo: cada actualización del módulo '
              'devuelve a su valor sembrado la de las reglas de la estructura general; las reglas propias del cliente no se tocan.')
+    # CC-12: qué pagos son salario VARIABLE y se promedian en las prestaciones (``HrPayslip._ne_promedio_variable``). Ninguna marca de base lo separa (la de prima y cesantías incluye sueldo, auxilio y vacaciones).
+    l10n_co_ne_promedia_variable = fields.Boolean(
+        string='Se promedia en prestaciones (salario variable)', default=False,
+        help='Si está marcada, lo que paga esta regla en los recibos confirmados de nómina y de bonificación (esta, solo si es salarial) se promedia y suma a la base de la prima de servicios (CST arts. 127, 253 y 306), '
+             'siempre que además esté marcada «Base de prima y cesantías». Se marca lo variable: horas extras, recargos, comisiones, bonificaciones y viáticos salariales; NO el sueldo, el auxilio de transporte, las '
+             'vacaciones ni lo no salarial. Solo el administrador del sistema puede marcarla o desmarcarla. Esta marca se siembra desde el XML del módulo: cada actualización del módulo devuelve a su valor sembrado la '
+             'de las reglas del módulo; las reglas propias del cliente no se tocan.')
     # Selector del concepto en «Agregar concepto» (22-nov, diseño aprobado por el TL; doc 74 §19): una regla «se alimenta de una novedad» si existe un tipo de novedad
     # (``hr.payslip.input.type``) con SU MISMO ``code``. Es la definición verificable (1 a 1 por ``code`` en la estructura general: 38 de 44 tipos; los otros 6 son de otras
     # estructuras o de las asignaciones salariales). Calculado y buscable: sin dato nuevo que mantener ni listas de códigos en el código.
     l10n_co_ne_alimentada_por_novedad = fields.Boolean(
         string='Se alimenta de una novedad', compute='_compute_ne_alimentada_por_novedad', search='_search_ne_alimentada_por_novedad',
         help='Verdadero si existe un tipo de novedad con el mismo código de esta regla: el usuario puede agregar ese concepto a mano en «Conceptos de pago» y el recibo lo '
-             'calcula con la novedad. Calculado: no se marca.')
+             'calcula con la novedad. Los días de ausencia (vacaciones, licencias e incapacidades) no cuentan: se registran en Ausencias. Calculado: no se marca.')
+
+    def _ne_alguna_lee_la_novedad(self, codigo):
+        """¿Alguna de estas reglas usa la novedad ``codigo``: por la «Otra entrada» nativa o porque alguna expresión de las que evalúa (condición, rango, código, cantidad o base del porcentaje) la pide a ``inputs``?"""
+        patron = re.compile(r'''inputs\s*(\[|\.get\(\s*)['"]%s['"]''' % re.escape(codigo))
+        for regla in self:
+            if regla.condition_select == 'input' and regla.condition_other_input_id.code == codigo:
+                return True
+            if regla.amount_select == 'input' and regla.amount_other_input_id.code == codigo:
+                return True
+            textos = (
+                regla.condition_select == 'python' and regla.condition_python, regla.condition_select == 'range' and regla.condition_range,
+                regla.amount_select == 'code' and regla.amount_python_compute, regla.amount_select in ('fix', 'percentage') and regla.quantity,
+                regla.amount_select == 'percentage' and regla.amount_percentage_base)
+            if any(patron.search(texto) for texto in textos if texto):
+                return True
+        return False
+
+    @api.model
+    def _ne_codigos_que_se_agregan_por_novedad(self):
+        """Códigos de los tipos de novedad que se pueden agregar a mano; los de días de ausencia no (Q-112: el recibo que los traiga se detiene)."""
+        codigos = set(self.env['hr.payslip.input.type'].sudo().search([]).mapped('code'))
+        return codigos - self.env['hr.payslip']._ne_codigos_de_ausencia()
 
     def _compute_ne_alimentada_por_novedad(self):
-        codigos = set(self.env['hr.payslip.input.type'].sudo().search([]).mapped('code'))
+        codigos = self._ne_codigos_que_se_agregan_por_novedad()
         for regla in self:
             regla.l10n_co_ne_alimentada_por_novedad = regla.code in codigos
 
     def _search_ne_alimentada_por_novedad(self, operator, value):
         if operator not in ('=', '!=') or not isinstance(value, bool):
             raise NotImplementedError('Solo se busca con = o != y un booleano.')
-        codigos = self.env['hr.payslip.input.type'].sudo().search([]).mapped('code')
+        codigos = sorted(self._ne_codigos_que_se_agregan_por_novedad())
         return [('code', 'in' if (operator == '=') == value else 'not in', codigos)]
 
     # Ajuste de David (22-nov, decisión del TL): las bases de la retención en la fuente solo se muestran en «Cálculo del salario» si el recibo tiene retención.
@@ -347,16 +389,16 @@ class HrSalaryRule(models.Model):
                 'Solo un administrador del sistema puede marcar o desmarcar «Vigilar habitualidad» en una regla salarial: decide de qué conceptos no salariales '
                 'avisa el recibo cuando se pagan mes a mes.'))
 
-    _NE_MARCAS_DE_LA_BASE_PRESTACIONAL = ('l10n_co_ne_base_prima_cesantias', 'l10n_co_ne_base_vacaciones')
+    _NE_MARCAS_DE_LA_BASE_PRESTACIONAL = ('l10n_co_ne_base_prima_cesantias', 'l10n_co_ne_base_vacaciones', 'l10n_co_ne_promedia_variable')
 
     def _ne_exigir_administrador_para_base_prestacional(self):
-        """.303: marcar o desmarcar las bases de las provisiones («Base de prima y cesantías», «Base de vacaciones») es del administrador del sistema, como «ajustable» y
+        """.303 y CC-12: marcar o desmarcar las bases de las prestaciones («Base de prima y cesantías», «Base de vacaciones», «Se promedia en prestaciones») es del administrador del sistema, como «ajustable» y
         «Vigilar habitualidad» (``base.group_system``). El superusuario (carga de datos del módulo, ``-u``) no pasa por aquí. Sin ``groups=`` en el campo: el cálculo de
         las provisiones lo lee con el usuario de nómina."""
         if not self.env.su and not self.env.user.has_group('base.group_system'):
             raise AccessError(_(
-                'Solo un administrador del sistema puede marcar o desmarcar la base de prima, cesantías o vacaciones en una regla salarial: decide qué pagos entran a la base '
-                'de las provisiones de prestaciones.'))
+                'Solo un administrador del sistema puede marcar o desmarcar la base de prima, cesantías o vacaciones, o el promedio de lo variable, en una regla salarial: decide qué pagos entran a la base '
+                'de las prestaciones y de sus provisiones.'))
 
     @api.model_create_multi
     def create(self, vals_list):
@@ -385,7 +427,7 @@ class HrSalaryRule(models.Model):
         'CO_DOTACION': 'naturaleza', 'CO_TELETRABAJO': 'naturaleza',
         'CO_INDEMNIZ': 'naturaleza', 'CO_LIQ_INDEMNIZACION': 'naturaleza',
         'CO_BONIF_RET': 'naturaleza',
-        # .299 (TL, 22-nov): el apoyo de sostenimiento del aprendiz (Ley 789/2002 art. 30) no es salario ni entra al IBC de esta forma (el aprendiz tiene su
+        # .299 (TL, 22-nov): el apoyo de sostenimiento del aprendiz (CST art. 81, modificado por la Ley 2466/2025 art. 21) no es salario ni entra al IBC de esta forma (el aprendiz tiene su
         # propio régimen de cotización): origen «naturaleza» para que el 40 % no lo cuente y ``_ne_ibc_pactados`` no lance el UserError de «sin clasificar».
         'CO_APOYO_SOST': 'naturaleza',
         # H-F1-09: el apoyo de la fase PRACTICA tambien es «naturaleza» para el IBC: aunque es base de las prestaciones, el IBC del aprendiz es 1 SMMLV (Decreto 223/2026, art. 2.2.6.3.3.4 par. 2) y
@@ -410,7 +452,7 @@ class HrSalaryRule(models.Model):
         'CO_LIQ_SALARIOS': 'salario', 'CO_LIQ_VACACIONES': 'vacaciones',
         'CO_LIQ_PRIMA': 'prestacion', 'CO_LIQ_CESANTIAS': 'prestacion',
         'CO_LIQ_INT_CES': 'prestacion', 'CO_LIQ_INDEMNIZACION': 'indemnizacion',
-        'CO_LIQ_VAC_DISFRUTADAS': 'salario', 'CO_LIQ_LIC_REM': 'salario',
+        'CO_LIQ_VAC_DISFRUTADAS': 'salario', 'CO_LIQ_LIC_REM': 'salario', 'CO_LIQ_CES_ANT': 'prestacion',
     }
 
     # Codigo de regla (identificador interno del modulo, no un valor
@@ -421,10 +463,12 @@ class HrSalaryRule(models.Model):
         'CO_PENSION_EMP': 'employee_afp', 'CO_PENSION_CIA': 'employee_afp',
         'CO_FSP': 'employee_afp',
         'CO_CCF_CIA': 'employee_ccf',
+        'CO_CES_VALOR': 'employee_cesantias',
+        'CO_LIQ_CES_ANT': 'liquidation_cesantias',
         'CO_ARL_CIA': 'company_arl',
         'CO_SENA_CIA': 'company_sena', 'CO_ICBF_CIA': 'company_icbf',
         'CO_RETEFUENTE': 'company_dian', 'CO_PRIMA_RETE': 'company_dian',
-        'CO_LIQ_RETE': 'company_dian', 'CO_BON_RETE': 'company_dian',
+        'CO_LIQ_RETE': 'company_dian', 'CO_BON_RETE': 'company_dian', 'CO_RETIRO_RETE': 'company_dian',
         'CO_SINDICATO': 'contract_sindicato', 'CO_AFC': 'contract_afc',
         'CO_PENSION_VOL': 'contract_pension_voluntaria',
         'CO_PLAN_COMP': 'contract_plan_complementario',
@@ -434,16 +478,39 @@ class HrSalaryRule(models.Model):
         'CO_LIQ_EMBARGO': 'distribution', 'CO_LIQ_LIBRANZAS': 'distribution',
         'CO_LIQ_SALUD': 'employee_eps', 'CO_LIQ_PENSION': 'employee_afp',
         'CO_LIQ_RETE': 'company_dian',
+        # Q-45: aportes de las estructuras de prima y bonificación
+        'CO_PRIMA_SALUD': 'employee_eps', 'CO_BON_SALUD': 'employee_eps',
+        'CO_PRIMA_PENSION': 'employee_afp', 'CO_BON_PENSION': 'employee_afp',
+        # Q-45: del empleado, lo que se le paga o se le provisiona, su neto y las deducciones sin entidad propia
+        **dict.fromkeys((
+            'CO_BASICO', 'CO_AUX_TRANS', 'CO_HED', 'CO_HEN', 'CO_HRN', 'CO_HEDDF', 'CO_HENDF', 'CO_HRDDF', 'CO_HRNDF',
+            'CO_COMISIONES', 'CO_BONIF_SAL', 'CO_BONIF_NOSAL', 'CO_AUX_ALIM', 'CO_VIATICOS_SAL', 'CO_VIATICOS_NOSAL',
+            'CO_DOTACION', 'CO_TELETRABAJO', 'CO_INC_COMUN', 'CO_INC_LABORAL', 'CO_LIC_MAT', 'CO_LIC_PAT', 'CO_LIC_REM',
+            'CO_LIC_NR', 'CO_VAC', 'CO_VAC_COMP', 'CO_PRIMA', 'CO_CESANTIAS', 'CO_INT_CES', 'CO_INT_CES_ANT', 'CO_APOYO_SOST',
+            'CO_APOYO_SOST_PRAC', 'CO_BONIF_RET', 'CO_INDEMNIZ', 'CO_REINTEGRO_DEV',
+            'CO_LIQ_SALARIOS', 'CO_LIQ_PRIMA', 'CO_LIQ_CESANTIAS', 'CO_LIQ_INT_CES', 'CO_LIQ_VAC_DISFRUTADAS',
+            'CO_LIQ_LIC_REM', 'CO_LIQ_VACACIONES', 'CO_LIQ_INDEMNIZACION', 'CO_PRIMA_VALOR', 'CO_BON_VALOR',
+            'CO_PROV_PRIMA', 'CO_PROV_CESANTIAS', 'CO_PROV_INT_CES', 'CO_PROV_VACACIONES', 'CO_CES_INT', 'CO_CES_AJUSTE',
+            'CO_CES_INT_AJUSTE', 'CO_OTRAS_DED', 'CO_REINTEGRO_DED',
+            'CO_NETO', 'CO_LIQ_NETO', 'CO_PRIMA_NETO', 'CO_BON_NETO', 'CO_CES_NETO'), 'employee'),
     }
+    # Q-45: en las reglas con dos cuentas, la de débito es del empleado salvo en estas, que llevan el mismo tercero en las dos
+    # (aportes patronales: gasto y pasivo con la entidad).
+    _L10N_CO_MISMO_TERCERO_EN_DEBITO = (
+        'CO_SALUD_CIA', 'CO_PENSION_CIA', 'CO_ARL_CIA', 'CO_CCF_CIA', 'CO_SENA_CIA', 'CO_ICBF_CIA', 'CO_LIQ_CES_ANT')
 
     @api.model
     def _l10n_co_cargar_origen_tercero(self):
         """Asigna el origen del tercero a las reglas del modulo (todas las
         estructuras comparten codigo) que aun no lo tienen."""
+        todas = self.with_context(active_test=False)
         for code, origen in self._L10N_CO_TERCERO_ORIGEN_POR_CODIGO.items():
-            self.search([
+            todas.search([
                 ('code', '=', code), ('l10n_co_tercero_origen', '=', False),
             ]).write({'l10n_co_tercero_origen': origen})
+            todas.search([
+                ('code', '=', code), ('l10n_co_tercero_origen_debito', '=', False),
+            ]).write({'l10n_co_tercero_origen_debito': origen if code in self._L10N_CO_MISMO_TERCERO_EN_DEBITO else 'employee'})
         for code, origen in self._L10N_CO_ORIGEN_NO_SALARIAL_POR_CODIGO.items():
             self.search([
                 ('code', '=', code), ('l10n_co_pila_origen_no_salarial', '=', False),
@@ -464,12 +531,26 @@ class HrSalaryRule(models.Model):
         cuenta = (debito or credito) if total >= 0 else (credito or debito)
         return cuenta.display_name if cuenta else False
 
-    def _l10n_co_cuenta_pasivo(self):
-        """Cuenta por pagar de la regla: account_credit si existe (aportes
-        de empresa: gasto en debito, pasivo en credito); si no, account_debit
-        (deducciones: el monto negativo hace caer el pasivo en credito)."""
+    def _ne_es_descuento(self):
+        """Por la naturaleza de la regla (su categoría o una superior es de deducciones), no por el signo del valor: un reembolso invierte los montos y sigue siendo un descuento."""
         self.ensure_one()
-        return self.account_credit or self.account_debit
+        categoria = self.category_id
+        while categoria:
+            if categoria.code in ('DEDU', 'DED'):
+                return True
+            categoria = categoria.parent_id
+        return False
+
+    def _l10n_co_origen_de_la_cuenta(self, cuenta_id):
+        """Q-45: origen del tercero de la línea del asiento que va a ``cuenta_id``. Con cuentas de débito y de crédito distintas, «Tercero de la cuenta débito» va en la que normalmente se debita y «Tercero de la
+        cuenta por pagar» en la otra. En un devengo o aporte se debita la cuenta de débito de la regla; en un descuento su valor es negativo, así que la cuenta de débito de la regla recibe el crédito (el pasivo con
+        la entidad) y la que se debita es la de crédito. Con una sola cuenta, «Tercero de la cuenta por pagar»."""
+        self.ensure_one()
+        if self.account_debit and self.account_credit and self.account_debit != self.account_credit:
+            se_debita = self.account_credit if self._ne_es_descuento() else self.account_debit
+            if cuenta_id == se_debita.id:
+                return self.l10n_co_tercero_origen_debito
+        return self.l10n_co_tercero_origen
 
     # ──────────────────────────────────────────────────────────────────────
     # E-3a (doc 59 §20.2): la regla nativa NET de nuestras estructuras da el neto real del modulo
@@ -484,6 +565,7 @@ class HrSalaryRule(models.Model):
         'hr_payroll_structure_co_liquidacion': 'CO_LIQ_NETO',
         'hr_payroll_structure_co_prima': 'CO_PRIMA_NETO',
         'hr_payroll_structure_co_bonificacion': 'CO_BON_NETO',
+        'hr_payroll_structure_co_cesantias': 'CO_CES_NETO',
     }
     _NE_FORMULA_NETO = "result = result_rules['%(codigo)s']['total'] if '%(codigo)s' in result_rules else 0.0"
 

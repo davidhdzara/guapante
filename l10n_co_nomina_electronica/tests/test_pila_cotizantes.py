@@ -97,6 +97,22 @@ class TestPilaCotizantesPorEmpleado(TransactionCase):
         self.assertAlmostEqual(asistente.summary_total_ibc, SALARIO * 1.5, delta=1.0)          # mes completo + una quincena
         self.assertAlmostEqual(asistente.summary_total_pension, SALARIO * 1.5 * 0.16, delta=100.0)
 
+    def test_el_reintegro_no_cambia_la_pila(self):
+        """.341: dos empleados iguales, uno con «Reintegro» a favor y en contra: sus líneas de la planilla son las mismas."""
+        for documento, importes in (('1000000021', ()), ('1000000022', (('input_co_reintegro_dev', 120000.0), ('input_co_reintegro_ded', 45000.0)))):
+            recibo = self._sin_calcular(self._contrato('Reintegro', documento), date(2026, 9, 1), date(2026, 9, 15))
+            recibo.input_line_ids = [Command.create({'input_type_id': self.env.ref('l10n_co_nomina_electronica.%s' % nombre).id, 'amount': valor}) for nombre, valor in importes]
+            recibo.compute_sheet()
+            self.assertEqual(len(recibo.line_ids.filtered(lambda l: l.code.startswith('CO_REINTEGRO'))), len(importes))
+            recibo.state = 'done'
+        asistente = self.env['l10n.co.hr.pila.wizard.v2'].create({'company_id': self.company.id, 'year': '2026', 'month': '09', 'tipo_planilla': 'E'})
+        asistente.action_validate()
+        self.assertTrue(asistente.validation_ok, asistente.validation_errors)
+        _encabezado, detalle = self._archivo(asistente)
+        campos = [campo for campo, _formato in pila_generator_v2._TIPO_02_FIELDS if campo not in ('secuencia', 'numero_documento')]
+        primera, segunda = [{campo: self._campo(pila_generator_v2._TIPO_02_FIELDS, linea, campo) for campo in campos} for linea in detalle]
+        self.assertEqual(segunda, primera)
+
     def test_los_totales_del_resumen_son_los_del_archivo(self):
         asistente = self._planilla_del_mes()
         _encabezado, detalle = self._archivo(asistente)
@@ -173,6 +189,7 @@ class TestPilaCotizantesPorEmpleado(TransactionCase):
         contrato.write({'date_end': date(2026, 9, 20), 'state': 'close'})
         primera = self._sin_calcular(contrato, date(2026, 9, 1), date(2026, 9, 15))
         liquidacion = self._sin_calcular(contrato, date(2024, 1, 1), date(2026, 9, 20), self.env.ref('l10n_co_nomina_electronica.hr_payroll_structure_co_liquidacion'))
+        liquidacion.state = 'done'          # Q-123: el retiro lo da la liquidación confirmada, no la fecha final del contrato
         novedades = self._novedades(liquidacion, primera | liquidacion)
         self.assertEqual((novedades['ret'], novedades['fecha_ret'], novedades['ing']), ('X', '2026-09-20', ''))
 
@@ -287,8 +304,10 @@ class TestPilaCotizantesPorEmpleado(TransactionCase):
         self.assertTrue(asistente.validation_ok, asistente.validation_errors)
         _encabezado, detalle = self._archivo(asistente)
         self.assertEqual(len(detalle), 1)
-        valores = {campo: self._campo(pila_generator_v2._TIPO_02_FIELDS, detalle[0], campo) for campo in ('aporte_fsp_subcuenta', 'avp_afiliado', 'total_cotizacion_pension', 'nov_avp')}
-        self.assertEqual(valores, {'aporte_fsp_subcuenta': '80000', 'avp_afiliado': '200000', 'total_cotizacion_pension': '1560000', 'nov_avp': 'X'})
+        valores = {campo: self._campo(pila_generator_v2._TIPO_02_FIELDS, detalle[0], campo)
+                   for campo in ('cotizacion_pension', 'avp_afiliado', 'avp_aportante', 'total_cotizacion_pension', 'aporte_fsp_subcuenta', 'aporte_fsp_subsistencia', 'nov_avp')}
+        # Q-113 (Anexo 2 PILA, campo 50 = 47 + 48 + 49): 1.280.000 + 200.000 + 0; los 80.000 del fondo de solidaridad van solo en sus campos, no sumados al total de pensión; Q-33: 8.000.000 x 0,5 % en solidaridad y en subsistencia (Ley 797/2003 art. 8).
+        self.assertEqual(valores, {'cotizacion_pension': '1280000', 'avp_afiliado': '200000', 'avp_aportante': '0', 'total_cotizacion_pension': '1480000', 'aporte_fsp_subcuenta': '40000', 'aporte_fsp_subsistencia': '40000', 'nov_avp': 'X'})
 
     def test_un_aporte_voluntario_reembolsado_no_se_marca(self):
         primera, segunda = self._quincenas(self._contrato('Devuelto', '1000000019'))

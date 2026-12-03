@@ -92,7 +92,7 @@ class L10nCoNeDocumentoSend(models.AbstractModel):
                                                doc=doc.display_name,
                                                estado=dict(doc._fields['state'].selection).get(doc.state)))
                 if doc.state == 'invoice_accepted':
-                    nuevos = grupo['recibos'].filtered(lambda s: not s.l10n_co_ne_documento_id)
+                    nuevos = doc._ne_por_adoptar(grupo['recibos'])
                     if company.l10n_co_ne_segmentar_mes:
                         nuevos = nuevos & doc._ne_recibos_del_segmento()      # H-F3-04: solo los de SU segmento
                     if nuevos and not nota:
@@ -101,7 +101,7 @@ class L10nCoNeDocumentoSend(models.AbstractModel):
                             'para incluirlos.'))
             if doc.eliminado or doc.legacy:
                 alerta('no_aplica', 'danger', _('El documento "%s" está eliminado o migrado: no se envía.', doc.display_name))
-            if doc.segmento > 1 and not doc.is_adjustment and not doc.state:
+            if doc.segmento > 1 and not doc.is_adjustment and (not doc._ne_estado_ante_dian() or doc._ne_rechazado_por_regenerar()):
                 # H-F3-04 (Q7 del TL): el segundo documento espera, sin error, a que el anterior sea aceptado. ``warning``, no ``danger``: un problema del segmento 2 no debe bloquear el envío del 1.
                 try:
                     espera = doc._ne_espera_anterior()
@@ -126,6 +126,19 @@ class L10nCoNeDocumentoSend(models.AbstractModel):
                 alerta('faltan_recibos', 'warning', _(
                     'Hay recibos del mes sin pagar o sin fecha de pago: %s.', ', '.join(faltan.mapped('display_name'))),
                     confirmable=True, confirma='mes_incompleto')
+            # Q-70: una quincena que nunca se creó no aparece en ninguna lista de recibos: se mira qué días del contrato no tienen nómina confirmada.
+            sin_nomina, otro_mes = self.env['l10n.co.ne.documento']._ne_avisos_dias_del_mes(company, grupo['employee'], periodo)
+            if sin_nomina:
+                alerta('dias_sin_nomina', 'warning', sin_nomina, confirmable=True, confirma='mes_incompleto')
+            if otro_mes:
+                alerta('dias_en_otro_mes', 'info', otro_mes)
+            # Q-111: lo pagado en el mes que retiene un documento de otro mes no entra: se dice y se confirma.
+            Documento = self.env['l10n.co.ne.documento']
+            en_otro = []
+            for slip, documentos in Documento._ne_recibos_en_otro_documento(company, grupo['employee'], periodo):
+                en_otro.append(Documento._ne_texto_en_otro_documento(slip, documentos))
+            if en_otro:
+                alerta('recibo_en_otro_documento', 'warning', ' '.join(en_otro), confirmable=True, confirma='mes_incompleto')
             # Plazo vencido con el bloqueo de la compañía activo (D7): exige confirmar el envío extemporáneo.
             if company.l10n_co_ne_bloquear_extemporaneo:
                 plazo = self._ne_plazo_del_grupo(grupo)
@@ -149,6 +162,16 @@ class L10nCoNeDocumentoSend(models.AbstractModel):
         return virtual.fecha_limite
 
     @api.model
+    def _ne_recibos_que_van(self, grupo):
+        """Q-83: los recibos que llevará el documento (o los documentos) del grupo, no solo los que se tenían abiertos. Lo ya transmitido muestra los suyos."""
+        documentos = grupo['documentos']
+        if documentos and not documentos.filtered(lambda d: d._ne_se_compone()):
+            return documentos.payslip_ids
+        if not grupo['period']:
+            return self.env['hr.payslip']
+        return self.env['l10n.co.ne.documento'].sudo()._ne_recibos_del_mes(grupo['company'], grupo['employee'], grupo['period'])          # solo lectura (nombres y fechas de los recibos)
+
+    @api.model
     def _ne_resumen(self, grupos):
         """HTML del resumen de grupos y alertas (solo texto: sin íconos ni colores propios)."""
         etiquetas = {'danger': _('Bloqueo'), 'warning': _('Advertencia'), 'info': _('Aviso')}
@@ -159,8 +182,24 @@ class L10nCoNeDocumentoSend(models.AbstractModel):
                                   grupo['period'].strftime('%Y-%m') if grupo['period'] else _('sin mes'))
             detalle = Markup('').join(
                 Markup('<li>%s: %s</li>') % (etiquetas.get(a['level'], a['level']), a['message']) for a in alertas)
+            van = self._ne_recibos_que_van(grupo).sorted(lambda s: (s.date_to, s.id))
+            if van:
+                textos = []
+                for s in van:          # un bucle y no un generador: `_()` busca el idioma en las variables del marco; en un generador sin `self` no lo encuentra, no traduce y avisa en el registro
+                    textos.append(_('%(recibo)s (%(desde)s a %(hasta)s)', recibo=s.display_name, desde=s.date_from, hasta=s.date_to))
+                detalle = Markup('<li>%s: %s</li>') % (_('Recibos del documento'), ', '.join(textos)) + detalle
             items.append(Markup('<li><b>%s</b><ul>%s</ul></li>') % (titulo, detalle))
         return Markup('<ul>%s</ul>') % Markup('').join(items) if items else False
+
+    @api.model
+    def _ne_motivo_sin_envio(self, doc):
+        """Por qué «Enviar y Procesar» no encola un documento incierto o rechazado."""
+        if doc.regla_90_sin_conciliar:
+            return _('La DIAN contestó «procesado anteriormente» (regla 90) y está por conciliar: use «Consultar estado DIAN por CUNE» o, si verificó que no hay un documento aceptado con ese número, '
+                     '«Usar el siguiente número» en el documento.')
+        if doc.incierto:
+            return _('Tiene un envío incierto: use «Consultar estado DIAN por CUNE» antes de volver a enviarlo.')
+        return _('La DIAN lo rechazó, pero tiene otro envío sin veredicto: consulte su estado antes de volver a enviarlo.')
 
     # ── ejecución ─────────────────────────────────────────────────────
     @api.model
@@ -208,8 +247,16 @@ class L10nCoNeDocumentoSend(models.AbstractModel):
                     lambda d, g=grupo: d.period == g['period'] and d.employee_id == g['employee'])
             elif grupo['documentos']:
                 for existente in grupo['documentos']:
+                    existente._ne_recomponer_nota_rechazada()
                     existente._ne_validar()
                     docs |= existente
+        # Un rechazado que la preparación no alcanzó (sus recibos ya no entran en ningún mes) no se salta en silencio: se revalida y, si no se puede, se lista.
+        for grupo in grupos:
+            if bloqueo.get(id(grupo)) is True:
+                continue
+            for existente in (grupo['documentos'] - docs).exists().filtered(lambda d: d.state == 'invoice_rejected'):
+                existente._ne_validar()
+                docs |= existente
         preparados = docs.ids
         if enviar:
             confirmados = {id(g) for g in grupos if bloqueo.get(id(g)) != 'preparar'}
@@ -221,10 +268,12 @@ class L10nCoNeDocumentoSend(models.AbstractModel):
             for doc in permitidos.sorted(lambda d: (d.period, d.employee_id.id, d.segmento, d.id)):       # H-F3-04: en orden de segmento (el segundo lleva el CUNE del primero)
                 try:
                     with self.env.cr.savepoint():
-                        if doc.state in (False, 'invoice_sending_failed') and not doc.is_being_sent:
-                            if not doc.state:
-                                # Sin envío previo: se (re)genera el XML vigente (reutiliza el consecutivo no usado, no
-                                # gasta otro); un envío fallido se reintenta con el MISMO XML y no se regenera.
+                        por_regenerar = doc._ne_rechazado_por_regenerar()
+                        estado = doc._ne_estado_ante_dian()
+                        if (estado in (False, 'invoice_sending_failed') or por_regenerar) and not doc.is_being_sent:
+                            if not estado or por_regenerar:
+                                # Sin envío previo o rechazado: se (re)genera el XML vigente (el número, según ``_ne_numero_se_conserva``);
+                                # un envío fallido se reintenta con el MISMO XML y no se regenera.
                                 doc.action_generar_xml()
                             doc._ne_encolar(confirmo_extemporaneo=confirma_ext)
                             encolados.append(doc.id)
@@ -234,6 +283,8 @@ class L10nCoNeDocumentoSend(models.AbstractModel):
                                     body=_('Mes incompleto confirmado por %(usuario)s el %(fecha)s.',
                                            usuario=self.env.user.name, fecha=fields.Date.context_today(self)),
                                     message_type='comment', subtype_xmlid='mail.mt_note')
+                        elif doc.incierto or doc.state == 'invoice_rejected':
+                            raise UserError(self._ne_motivo_sin_envio(doc))          # se lista: nunca «0 encolados» sin decir por qué
                 except UserError as error:
                     bloqueados.append('%s: %s' % (doc.display_name, error))
         return {'preparados': preparados, 'encolados': encolados, 'bloqueados': bloqueados}

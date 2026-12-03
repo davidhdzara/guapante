@@ -15,7 +15,7 @@ contexto ``ne_regenerar_calculo``) y el campo de la vista es de solo lectura. NO
 
 from odoo import api, fields, models, _
 from odoo.exceptions import UserError
-from odoo.tools.misc import formatLang
+from odoo.tools.misc import format_date, formatLang
 
 # Secciones de categoría que muestra esta pestaña (``hr.salary.rule.category.l10n_co_ne_seccion_concepto``). ``costo_empresa`` entra con una sección
 # POR CATEGORÍA (aportes de la empresa, provisiones), titulada con el nombre de la categoría. Los devengados y las deducciones NO: van en «Conceptos de pago».
@@ -133,6 +133,141 @@ class L10nCoPayslipCalculo(models.Model):
                     valores.append({'slip_id': recibo.id, 'sequence': siguiente(), 'display_type': 'line_note', 'name': texto})
             if clave == 'bases':
                 valores.extend(self._fila_del_exceso(recibo, siguiente))
+        valores.extend(self._filas_del_promedio(recibo, siguiente))
+        valores.extend(self._filas_de_la_prima_por_tramos(recibo, siguiente))
+        valores.extend(self._filas_de_cesantias_anteriores(recibo, siguiente))          # Q-134
+        valores.extend(self._filas_de_vacaciones_e_indemnizacion_variable(recibo, siguiente))          # Q-116
+        return valores
+
+    @api.model
+    def _filas_de_vacaciones_e_indemnizacion_variable(self, recibo, siguiente):
+        """Q-116: el sueldo, el promedio variable, la ventana y los recibos leídos de las vacaciones disfrutadas y de la indemnización. Solo si hay algo variable y la hoja está al día."""
+        try:
+            if not (recibo.env.context.get('ne_calculando') or (recibo.l10n_co_ne_huella_calculo and recibo.l10n_co_ne_huella_calculo == recibo._ne_huella_calculo())):
+                return []
+            bloques = []
+            if recibo.line_ids.filtered(lambda l: l.code in ('CO_VAC', 'CO_LIQ_VAC_DISFRUTADAS') and l.total):
+                bloques += [(_('Vacaciones desde el %s', format_date(self.env, ini)), variable) for _a, _d, ini, _f, _v, variable in recibo._ne_vacaciones_por_ausencia()]
+            if recibo.line_ids.filtered(lambda l: l.code == 'CO_LIQ_INDEMNIZACION' and l.total):
+                bloques.append((_('Indemnización'), recibo._ne_variable_indemnizacion()))
+        except UserError:
+            return []
+        valores = []
+        for titulo, variable in bloques:
+            if not variable or not variable['promedio']:
+                continue
+            valores.append({'slip_id': recibo.id, 'sequence': siguiente(), 'display_type': 'line_section', 'name': _('%s: sueldo más promedio variable', titulo)})
+            sueldo = recibo.contract_id.wage
+            for nombre, valor in ((_('Sueldo del contrato'), sueldo), (_('Promedio variable del %(desde)s al %(hasta)s', desde=format_date(self.env, variable['inicio']), hasta=format_date(self.env, variable['corte'] or variable['inicio'])), variable['promedio'])):
+                valores.append({'slip_id': recibo.id, 'sequence': siguiente(), 'quantity': 1.0, 'rate': 100.0, 'amount': valor, 'total': valor, 'name': nombre})
+            if variable['recibos']:
+                valores.append({'slip_id': recibo.id, 'sequence': siguiente(), 'display_type': 'line_note', 'name': _('Recibos leídos: %s', ', '.join(r.number or r.name for r, _v in variable['recibos']))})
+        return valores
+
+    @api.model
+    def _filas_de_la_prima_por_tramos(self, recibo, siguiente):
+        """Con cambio de sueldo fijo en el periodo de la prima: cada tramo (fechas, sueldo, auxilio y días) y la base promediada. Fuera del cálculo, solo si la hoja está al día."""
+        try:
+            detalle = recibo._ne_prima_fija()
+            if not detalle['cambia']:
+                return []
+            if not (recibo.env.context.get('ne_calculando') or (recibo.l10n_co_ne_huella_calculo and recibo.l10n_co_ne_huella_calculo == recibo._ne_huella_calculo())):
+                return []
+        except UserError:
+            return []
+
+        def fila(nombre, valor, **extra):
+            return dict({'slip_id': recibo.id, 'sequence': siguiente(), 'quantity': 1.0, 'rate': 100.0, 'amount': valor, 'total': valor, 'name': nombre}, **extra)
+        valores = [{'slip_id': recibo.id, 'sequence': siguiente(), 'display_type': 'line_section', 'name': _('Base de la prima por sueldo (promedio proporcional por días)')}]
+        for tramo in detalle['tramos']:
+            fechas = {'desde': format_date(self.env, tramo['desde']), 'hasta': format_date(self.env, tramo['hasta'])}
+            valores.append(fila(_('Sueldo del %(desde)s al %(hasta)s (días)', **fechas), tramo['sueldo'], quantity=tramo['dias'], total=tramo['sueldo'], unidad='dias'))
+            if tramo['auxilio']:
+                valores.append(fila(_('Auxilio de transporte del %(desde)s al %(hasta)s', **fechas), tramo['auxilio']))
+        valores.append(fila(_('Base fija de la prima (sueldo y auxilio promediados)'), detalle['base']))
+        return valores
+
+    @api.model
+    def _filas_de_cesantias_anteriores(self, recibo, siguiente):
+        """Q-134: lo que la liquidación dice de las cesantías de años anteriores (pagadas aquí y sus intereses, consignadas, mora). Fuera del cálculo, solo si la hoja está al día."""
+        try:
+            if not recibo._ne_es_liquidacion():
+                return []
+            if not (recibo.env.context.get('ne_calculando') or (recibo.l10n_co_ne_huella_calculo and recibo.l10n_co_ne_huella_calculo == recibo._ne_huella_calculo())):
+                return []
+            textos = recibo._ne_liq_textos_ces_anteriores()
+        except UserError:
+            return []
+        if not textos:
+            return []
+        return [{'slip_id': recibo.id, 'sequence': siguiente(), 'display_type': 'line_section', 'name': _('Cesantías de años anteriores')}] + [
+            {'slip_id': recibo.id, 'sequence': siguiente(), 'display_type': 'line_note', 'name': texto} for texto in textos]
+
+    @api.model
+    def _filas_del_promedio(self, recibo, siguiente):
+        """CC-12 y Q-78: de dónde sale la base de las cesantías y el promedio del salario variable que suma a la base de la prima o de las cesantías (CST arts. 253 y 306): los recibos leídos con su valor, la novedad de lo no registrado, los días promediados,
+        la fecha de corte y los meses sin recibo. Solo si hay algo que explicar. No son líneas del recibo.
+        Fuera del cálculo (por ejemplo al actualizar el módulo) solo salen si la hoja se calculó con los datos de hoy: una prima anterior a esta versión no mostraría un promedio que no está en sus líneas."""
+        try:
+            cesantias = recibo._ne_es_cesantias_anuales() or recibo._ne_es_liquidacion()          # Q-78
+            if cesantias:
+                if not (recibo._ne_causa_cesantias() if recibo._ne_es_cesantias_anuales() else recibo._ne_liq_causa_cesantias()):
+                    return []
+            elif not recibo._ne_aplica_promedio_variable():
+                return []
+            if not (recibo.env.context.get('ne_calculando') or (recibo.l10n_co_ne_huella_calculo and recibo.l10n_co_ne_huella_calculo == recibo._ne_huella_calculo())):
+                return []
+            datos = recibo._ne_cesantias_datos() if cesantias else None
+            detalle = datos['variable'] if cesantias else recibo._ne_promedio_prima()
+        except UserError:
+            return []                                        # el cálculo y el aviso del recibo dicen qué falta
+        hay_promedio = bool(detalle) and bool(detalle['faltan'] or detalle['novedad'] is not None or any(valor for _recibo, valor in detalle['recibos']))
+        anual = cesantias and recibo._ne_es_cesantias_anuales()
+        explica_base = cesantias and (anual or hay_promedio or recibo.company_id.currency_id.compare_amounts(datos['salario'], recibo.contract_id.wage) != 0)
+        if not (hay_promedio or explica_base):
+            return []
+
+        def fila(nombre, valor):
+            return {'slip_id': recibo.id, 'sequence': siguiente(), 'quantity': 1.0, 'rate': 100.0, 'amount': valor, 'total': valor, 'name': nombre}
+
+        def nota(texto):
+            return {'slip_id': recibo.id, 'sequence': siguiente(), 'display_type': 'line_note', 'name': texto}
+
+        def fecha(valor):
+            return format_date(self.env, valor)
+        valores = []
+        if explica_base:
+            valores.append({'slip_id': recibo.id, 'sequence': siguiente(), 'display_type': 'line_section', 'name': _('Base de las cesantías (CST, artículo 253)')})
+            valores.append(fila(_('Salario') if recibo.company_id.currency_id.compare_amounts(datos['salario'], recibo.contract_id.wage) == 0 else _('Salario promedio del último año (el sueldo varió en los últimos tres meses)'), datos['salario']))
+            valores.append(fila(_('Auxilio de transporte'), datos['auxilio']))
+            valores.append(fila(_('Promedio mensual de lo variable'), datos['promedio']))
+            valores.append(fila(_('Base de las cesantías'), datos['base']))
+            if anual:
+                valores.append(fila(_('Cesantías provisionadas en el año'), recibo._ne_cesantias_provisionadas('CO_PROV_CESANTIAS')))
+                valores.append(fila(_('Intereses provisionados en el año'), recibo._ne_cesantias_provisionadas('CO_PROV_INT_CES')))
+                for codigo, nombre in (('CO_PROV_CESANTIAS', _('Cesantías provisionadas fuera del sistema (novedad)')), ('CO_PROV_INT_CES', _('Intereses provisionados fuera del sistema (novedad)'))):
+                    externo = recibo._ne_cesantias_provision_externa(codigo)
+                    if externo:
+                        valores.append(fila(nombre, externo))
+            pagado = recibo._ne_intereses_pagados()
+            if pagado:
+                valores.append(fila(_('Intereses ya pagados en el año (se restan)'), pagado))
+        if not hay_promedio:
+            return valores
+        valores.append({'slip_id': recibo.id, 'sequence': siguiente(), 'display_type': 'line_section',
+                        'name': _('Salario variable promediado para las cesantías') if cesantias else _('Salario variable promediado para la prima')})
+        for leido, valor in detalle['recibos']:
+            valores.append(fila(_('Variable de %(recibo)s (%(desde)s a %(hasta)s)', recibo=leido.number or leido.name, desde=fecha(leido.date_from), hasta=fecha(leido.date_to)), valor))
+        if detalle['novedad'] is not None:
+            valores.append(fila(_('Variables no registradas en el sistema'), detalle['novedad']))
+        valores.append(fila(_('Total variable promediado'), detalle['total']))
+        if detalle['corte']:
+            valores.append(dict(fila(_('Días promediados del %(desde)s al %(hasta)s (días comerciales)', desde=fecha(detalle['inicio']), hasta=fecha(detalle['corte'])), 0.0), quantity=detalle['dias'], unidad='dias'))
+        valores.append(fila(_('Promedio mensual de lo variable que suma a la base (total ÷ días × mes comercial)'), detalle['promedio']))
+        if detalle['dias_excluidos']:
+            valores.append(nota(_('No se cuentan %s días de suspensión, licencia no remunerada, incapacidad, maternidad o paternidad.', formatLang(self.env, detalle['dias_excluidos'], digits=2))))
+        if detalle['faltan'] and detalle['novedad'] is None:
+            valores.append(nota(_('Meses sin recibos confirmados completos: %s.', ', '.join(format_date(self.env, mes, date_format='MMMM yyyy') for mes in detalle['faltan']))))
         return valores
 
     @api.model
@@ -140,12 +275,17 @@ class L10nCoPayslipCalculo(models.Model):
         """.299 (c): fila informativa del EXCESO DEL 40 % de los pagos no salariales pactados (Ley 1393/2010 art. 30) que pasa al IBC de salud, pensión y ARL,
         al final de «Bases». Solo si el recibo tiene pagos pactados (``CO_IBC_PACTADOS`` con valor); con 0 en el exceso se muestra igual: el auditor ve que se
         revisó el límite. No es una línea del recibo (``line_id`` vacío) y sale de la MISMA función que el IBC (``_ne_exceso_no_salarial``). Los códigos de las
-        dos bases son identificadores internos del módulo."""
+        dos bases son identificadores internos del módulo.
+        H-F5-09: con salario integral la antecede el total sobre el que se mide el 40 % (el salario al 100 %, no el 70 % que cotiza, más los pagos pactados), para que el exceso se pueda rehacer desde las dos filas;
+        en salario ordinario no se agrega."""
         por_codigo = {linea.code: linea.total for linea in recibo.line_ids.filtered(lambda l: l.code in ('CO_IBC_REMUN', 'CO_IBC_PACTADOS'))}
         pactados = por_codigo.get('CO_IBC_PACTADOS', 0.0)
         if not pactados:
             return []
-        exceso = recibo._ne_exceso_no_salarial(por_codigo.get('CO_IBC_REMUN', 0.0), pactados)
-        return [{
-            'slip_id': recibo.id, 'sequence': siguiente(), 'quantity': 1.0, 'rate': 100.0, 'amount': exceso, 'total': exceso,
-            'name': _('Exceso del 40 % de los pagos no salariales pactados (pasa al IBC)')}]
+        remuneracion = por_codigo.get('CO_IBC_REMUN', 0.0)
+        exceso = recibo._ne_exceso_no_salarial(remuneracion, pactados)
+
+        def fila(nombre, valor):
+            return {'slip_id': recibo.id, 'sequence': siguiente(), 'quantity': 1.0, 'rate': 100.0, 'amount': valor, 'total': valor, 'name': nombre}
+        base = [fila(_('Total de la remuneración sobre la que se mide el 40 % (salario integral al 100 % más pagos pactados)'), remuneracion + pactados)] if recibo.contract_id.l10n_co_ne_integral_salary else []
+        return base + [fila(_('Exceso del 40 % de los pagos no salariales pactados (pasa al IBC)'), exceso)]

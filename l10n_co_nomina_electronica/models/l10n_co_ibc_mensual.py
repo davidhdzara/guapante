@@ -149,7 +149,7 @@ class L10nCoIbcMensual(models.Model):
             CO_IBC_PARAF (``diferencia_paraf`` en 0); en el semanal ambos factores escalan por igual (30 / días pagados)."""
             return recibo._ne_ibc_parafiscales(
                 sum(l.total for l in recibo.line_ids if l.code == 'CO_IBC_SALARIAL') * f_paraf,
-                sum(l.total for l in recibo.line_ids if l.code == 'CO_DIAS_PARAF') * f_paraf)
+                sum(l.total for l in recibo.line_ids if l.code == 'CO_DIAS_PARAF') * f_paraf, recibo._ne_compensadas())          # Q-08
         vals = {
             'payslip_ids': [(6, 0, slips.ids)],
             'ibc_sp': ibc_sp,

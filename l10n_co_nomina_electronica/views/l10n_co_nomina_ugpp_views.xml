@@ -33,6 +33,9 @@
                            statusbar_visible="draft,generated"/>
                 </header>
                 <sheet>
+                    <div class="alert alert-warning" role="alert" invisible="not l10n_co_ne_aviso_retiro">
+                        <field name="l10n_co_ne_aviso_retiro" readonly="1"/>
+                    </div>
                     <div class="oe_title">
                         <h1>
                             <field name="name" readonly="1"/>

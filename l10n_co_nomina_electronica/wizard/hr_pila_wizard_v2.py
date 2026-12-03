@@ -14,10 +14,14 @@ Genera el archivo PILA completo con registros Tipo 01 (encabezado)
 
 import base64
 import logging
+import math
 from datetime import date, timedelta
+
+from dateutil.relativedelta import relativedelta
 
 from odoo import api, fields, models, _
 from odoo.exceptions import UserError
+from odoo.tools.misc import format_amount
 
 from ..services import pila_generator_v2
 from ..services import dian_utils
@@ -183,6 +187,15 @@ class L10nCoHrPilaWizardV2(models.TransientModel):
         currency_field='currency_id',
         readonly=True,
     )
+    summary_total_fsp = fields.Monetary(
+        string='Total Fondo de Solidaridad', currency_field='currency_id', readonly=True)
+    summary_diferencias = fields.Text(
+        string='Diferencia planilla contra recibos', readonly=True,
+        help='Lo que la planilla paga de más o de menos frente a lo causado en los recibos, por el redondeo de la planilla (D. 780 de 2016, art. 3.2.1.5) y el IBC consolidado del mes. Los recibos y el asiento no cambian: '
+             'la diferencia se registra al pagar.')
+    validation_warnings = fields.Text(string='Avisos', readonly=True)
+    hay_mes_incompleto = fields.Boolean(readonly=True)
+    confirmo_mes_incompleto = fields.Boolean(string='Confirmo mes incompleto', help='Genera la planilla sin los días pagados fuera del sistema; hay que completarlos en el operador.')
     summary_total_nomina = fields.Monetary(
         string='Valor total de la nómina',
         help='Campo 20 del encabezado de la planilla: suma del IBC de Caja de Compensación de los cotizantes del archivo. No es el neto pagado.',
@@ -374,6 +387,10 @@ class L10nCoHrPilaWizardV2(models.TransientModel):
                     % emp_name
                 )
 
+        incompletos = self._ne_pila_mes_incompleto(payslips)
+        if incompletos and not self.confirmo_mes_incompleto:
+            errors.extend('- %s' % texto for texto in incompletos)
+
         # Calcular resumen sobre los mismos registros que lleva el archivo (.330)
         cotizantes = self._ne_cotizantes_pila(payslips)
         resumen = pila_generator_v2.compute_summary(cotizantes)
@@ -392,7 +409,11 @@ class L10nCoHrPilaWizardV2(models.TransientModel):
             'summary_total_sena': resumen['total_aporte_sena'],
             'summary_total_icbf': resumen['total_aporte_icbf'],
             'summary_total_general': resumen['total_general'],
+            'summary_total_fsp': resumen['total_aporte_fsp'],
+            'summary_diferencias': self._ne_pila_diferencias(cotizantes),
             'summary_total_nomina': self._ne_valor_total_nomina(cotizantes),
+            'validation_warnings': '\n'.join(filter(None, [self._ne_pila_avisos_de_retiro(payslips)] + incompletos)) or False,
+            'hay_mes_incompleto': bool(incompletos),
         }
         self.write(vals)
 
@@ -455,6 +476,10 @@ class L10nCoHrPilaWizardV2(models.TransientModel):
                 '%s/%s en la compania "%s".',
                 self.month, self.year, company.name,
             ))
+
+        incompletos = self._ne_pila_mes_incompleto(payslips)
+        if incompletos and not self.confirmo_mes_incompleto:
+            raise UserError('\n'.join(incompletos))
 
         # Construir datos de cotizantes (Tipo 02); el encabezado suma sus valores
         cotizantes = self._ne_cotizantes_pila(payslips)
@@ -660,10 +685,81 @@ class L10nCoHrPilaWizardV2(models.TransientModel):
         Caja lo lleva en cero. No es el neto pagado."""
         return sum(int(round(float(cotizante.get('ibc_ccf') or 0))) for cotizante in cotizantes)
 
+    def _ne_pila_avisos_de_retiro(self, payslips):
+        """Q-123: contratos del periodo con fecha final cumplida y sin liquidación confirmada. No bloquea."""
+        self.ensure_one()
+        fin = date(int(self.year), int(self.month), 1) + relativedelta(months=1, days=-1)
+        textos = []
+        for empleado in payslips.mapped('employee_id'):
+            aviso = self._ne_recibo_mas_reciente(payslips.filtered(lambda s, e=empleado: s.employee_id == e))._ne_aviso_sin_liquidacion(fin)
+            if aviso:
+                textos.append(aviso)
+        return '\n'.join(textos) or False
+
+    def _ne_pila_mes_incompleto(self, payslips):
+        """Liquidaciones del periodo con días del mes pagados fuera del sistema: la planilla saldría sin ellos."""
+        textos = []
+        for recibo in payslips:
+            fecha = recibo._ne_liq_fuera_estado()[0]
+            if fecha:
+                textos.append(_('La planilla queda incompleta: faltan los días del %(desde)s al %(hasta)s de %(empleado)s, pagados fuera del sistema. Registre y confirme esa nómina en Odoo y genere otra vez; '
+                                'o marque «Confirmo mes incompleto» y complételos en el operador.', desde=max(fecha.replace(day=1), recibo.contract_id.date_start), hasta=fecha, empleado=recibo.employee_id.name))
+        return textos
+
     @api.model
     def _ne_recibo_mas_reciente(self, recibos):
         """H-F1-10: la línea PILA toma los datos del cotizante del recibo MÁS RECIENTE del mes (el orden nativo de ``hr.payslip`` es ``date_to desc``: ``[-1]`` daba el más antiguo). Igual que v19."""
         return recibos.sorted(lambda slip: (slip.date_to, slip.date_from, slip.id))[-1]
+
+    # ──────────────────────────────────────────────────────────────────
+    # Redondeo de la planilla (D. 780/2016 art. 3.2.1.5, mod. D. 1990/2016) y fondo de solidaridad
+    # ──────────────────────────────────────────────────────────────────
+    def _ne_pila_redondear(self, valor, parametro):
+        """``valor`` al múltiplo superior que fija el parámetro (un múltiplo exacto no sube). El redondeo previo a 5 decimales evita que la coma flotante suba un valor exacto."""
+        self.ensure_one()
+        fecha = date(int(self.year), int(self.month), 1) if self.year and self.month else fields.Date.context_today(self)
+        multiplo = self.env['hr.rule.parameter']._get_parameter_from_code(parametro, fecha)
+        return int(math.ceil(round(valor / multiplo, 5)) * multiplo)
+
+    def _ne_pila_ibc(self, valor):
+        return self._ne_pila_redondear(valor, 'l10n_co_pila_multiplo_ibc')
+
+    def _ne_pila_aporte(self, valor):
+        return self._ne_pila_redondear(valor, 'l10n_co_pila_multiplo_aporte')
+
+    def _ne_pila_fsp(self, payslip, ibc, descontado):
+        """``(solidaridad, subsistencia)``, campos 51 y 52 (Ley 797/2003 art. 8), solo si en el mes se descontó el fondo: el ingreso base por el porcentaje de cada subcuenta según su tramo. Si el ingreso base del mes no llega al
+        umbral y aun así hubo descuento, lo descontado va en la de solidaridad."""
+        if self.company_id.currency_id.is_zero(descontado):
+            return 0, 0
+        total = payslip._ne_rete_fsp_pct(ibc)
+        if not total:
+            return self._ne_pila_aporte(descontado), 0
+        solidaridad = min(payslip._rule_parameter('l10n_co_fsp_pct_solidaridad', payslip._ne_fecha_parametros()), total)
+        return self._ne_pila_aporte(ibc * solidaridad / 100.0), self._ne_pila_aporte(ibc * (total - solidaridad) / 100.0)
+
+    # Subsistema -> (campos del registro, códigos de las líneas de los recibos)
+    _NE_PILA_SUBSISTEMAS = (
+        ('Pensión', ('cotizacion_pension',), ('CO_PENSION_EMP', 'CO_PENSION_CIA')),
+        ('Fondo de solidaridad', ('aporte_fsp_subcuenta', 'aporte_fsp_subsistencia'), ('CO_FSP',)),
+        ('Salud', ('cotizacion_salud',), ('CO_SALUD_EMP', 'CO_SALUD_CIA')),
+        ('Riesgos laborales', ('cotizacion_arl',), ('CO_ARL_CIA',)),
+        ('Caja de compensación', ('aporte_ccf',), ('CO_CCF_CIA',)),
+        ('SENA', ('aporte_sena',), ('CO_SENA_CIA',)),
+        ('ICBF', ('aporte_icbf',), ('CO_ICBF_CIA',)),
+    )
+
+    def _ne_pila_diferencias(self, cotizantes):
+        """Texto con la planilla contra los recibos por subsistema; solo los que difieren."""
+        lineas = []
+        for nombre, campos, codigos in self._NE_PILA_SUBSISTEMAS:
+            planilla = sum(c.get(campo) or 0 for c in cotizantes for campo in campos)
+            recibos = sum(c.get('_recibos', {}).get(codigo, 0.0) for c in cotizantes for codigo in codigos)
+            if abs(planilla - recibos) >= 1.0:
+                lineas.append(_('%(subsistema)s: planilla %(planilla)s, recibos %(recibos)s, diferencia %(diferencia)s.', subsistema=nombre,
+                                planilla=format_amount(self.env, planilla, self.currency_id), recibos=format_amount(self.env, recibos, self.currency_id),
+                                diferencia=format_amount(self.env, planilla - recibos, self.currency_id)))
+        return '\n'.join(lineas) or False
 
     # ──────────────────────────────────────────────────────────────────
     # Builder: Datos de cotizante (Tipo 02)
@@ -684,10 +780,10 @@ class L10nCoHrPilaWizardV2(models.TransientModel):
         return {
             'ibc_pension': ibc_sp if cotiza else ibc_normal,
             'dias_pension': dias_sp if cotiza else dias_sp - dias_sln,
-            'cotizacion_pension': round(
+            'cotizacion_pension': self._ne_pila_aporte(
                 ibc_normal * tarifa_afp
                 + (ibc_sln * _p('l10n_co_pct_pension_empleador') / 100 if cotiza else 0.0)),
-            'cotizacion_salud': round(
+            'cotizacion_salud': self._ne_pila_aporte(
                 ibc_normal * tarifa_eps
                 + (0.0 if exonerado else ibc_sln * _p('l10n_co_pct_salud_empleador') / 100)),
         }
@@ -758,9 +854,9 @@ class L10nCoHrPilaWizardV2(models.TransientModel):
             getattr(contract, 'l10n_co_ne_integral_salary', False))
 
         # IBC y dias por subsistema: del consolidado mensual (40%, piso, techo ya aplicados)
-        ibc_sp = consolidado.ibc_sp
-        ibc_arl = consolidado.ibc_arl
-        ibc_paraf = consolidado.ibc_paraf
+        ibc_sp = self._ne_pila_ibc(consolidado.ibc_sp)          # Q-32: el IBC reportado va al peso superior y los aportes salen de él
+        ibc_arl = self._ne_pila_ibc(consolidado.ibc_arl)
+        ibc_paraf = self._ne_pila_ibc(consolidado.ibc_paraf)
         dias_sp = consolidado.dias_sp
         dias_arl = consolidado.dias_arl
         dias_paraf = consolidado.dias_paraf
@@ -794,15 +890,14 @@ class L10nCoHrPilaWizardV2(models.TransientModel):
         # Detectar novedades del período
         novedades = self._detect_novedades(payslip, payslips)
 
-        # Indicador de exoneración parafiscales (Art. 114-1 ET, Ley 1607/2012)
-        # -- mismo criterio centralizado que usan las reglas salariales
-        # CO_SENA_CIA/CO_ICBF_CIA/CO_SALUD_CIA, para que PILA y nómina no
-        # puedan divergir para el mismo empleado.
         ibc_sln = min(consolidado.ibc_sln, ibc_sp)
         dias_sln = min(consolidado.dias_sln, dias_sp)
-        # La base SLN no es remuneracion devengada: no cuenta para el umbral de exoneracion.
-        exonerado = 'S' if self.company_id._is_exonerado_parafiscales(
-            ibc_sp - ibc_sln, payslip._ne_fecha_parametros()) else 'N'
+        # Exoneración del art. 114-1 E.T.: la misma decisión por trabajador y mes que las reglas CO_SALUD_CIA, CO_SENA_CIA y CO_ICBF_CIA. Exonerado: campo 76 «S», salud con la tarifa del trabajador y SENA e
+        # ICBF en cero (Res. 2388/2016, anexo 2, campos 54, 66 a 69 y 76).
+        exonerado = 'S' if payslip._ne_exonerado_114_1() else 'N'
+        if exonerado == 'S':
+            tarifa_eps = _p('l10n_co_pct_salud_empleado') / 100
+            tarifa_sena = tarifa_icbf = 0.0
 
         # Cálculos de aportes
         # Sobre el IBC consolidado (lo que realmente se paga en la planilla). Las lineas de
@@ -815,12 +910,13 @@ class L10nCoHrPilaWizardV2(models.TransientModel):
         dias_pension = sp['dias_pension']
         cotizacion_pension = sp['cotizacion_pension']
         cotizacion_salud = sp['cotizacion_salud']
-        cotizacion_arl = round(ibc_arl * tarifa_arl)
-        aporte_ccf_val = round(ibc_paraf * tarifa_ccf)
-        aporte_sena_val = round(ibc_paraf * tarifa_sena)
-        aporte_icbf_val = round(ibc_paraf * tarifa_icbf)
-        avp_afiliado = get_line('CO_PENSION_VOL')
-        total_pension = cotizacion_pension + round(fsp) + avp_afiliado
+        cotizacion_arl = self._ne_pila_aporte(ibc_arl * tarifa_arl)
+        aporte_ccf_val = self._ne_pila_aporte(ibc_paraf * tarifa_ccf)
+        aporte_sena_val = self._ne_pila_aporte(ibc_paraf * tarifa_sena)
+        aporte_icbf_val = self._ne_pila_aporte(ibc_paraf * tarifa_icbf)
+        avp_afiliado = self._ne_pila_aporte(get_line('CO_PENSION_VOL'))
+        fsp_solidaridad, fsp_subsistencia = self._ne_pila_fsp(payslip, max(ibc_sp - ibc_sln, 0.0), fsp)          # Q-33: sobre los días SLN el trabajador no aporta
+        total_pension = cotizacion_pension + avp_afiliado          # Q-113: campo 50 = 47 + 48 + 49 (este último, 0); el fondo de solidaridad va solo en los campos 51 y 52
 
         return {
             # Identificación
@@ -894,8 +990,9 @@ class L10nCoHrPilaWizardV2(models.TransientModel):
             'avp_afiliado': avp_afiliado,
             'avp_aportante': 0,
             'total_cotizacion_pension': total_pension,
-            'aporte_fsp_subcuenta': round(fsp),
-            'aporte_fsp_subsistencia': 0,
+            'aporte_fsp_subcuenta': fsp_solidaridad,
+            'aporte_fsp_subsistencia': fsp_subsistencia,
+            '_recibos': {codigo: get_line(codigo) for _nombre, _campos, codigos in self._NE_PILA_SUBSISTEMAS for codigo in codigos},          # no va al archivo
             'valor_no_retenido': 0,
 
             # Salud
@@ -1023,10 +1120,11 @@ class L10nCoHrPilaWizardV2(models.TransientModel):
             nov['ing'] = 'X'
             nov['fecha_ing'] = str(ingreso)
 
-        # Retiro: el contrato del recibo más reciente termina en el mes (el que termina para seguir con otro no es un retiro)
-        if contract.date_end and inicio_mes <= contract.date_end < siguiente:
+        # Retiro (Q-123): el de la liquidación del contrato del recibo más reciente, no la fecha final del contrato (un cambio de contrato o un fijo que se prorroga no es retiro)
+        retiro = payslip._ne_retiro_del_mes(inicio_mes, fin_mes)
+        if retiro:
             nov['ret'] = 'X'
-            nov['fecha_ret'] = str(contract.date_end)
+            nov['fecha_ret'] = str(retiro)
 
         # Ausencias validadas del empleado que tocan el mes, en orden: con dos del mismo campo quedan la marca y las fechas de la última (la línea por novedad aún no existe)
         leaves = self.env['hr.leave'].search([

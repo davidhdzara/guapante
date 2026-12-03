@@ -16,7 +16,7 @@ Reglas (cardinalidades del XSD v1.0.6 de la caja de herramientas DIAN, leidas de
 - Listas [0..N] (HEDs..., Vacaciones, Incapacidades, Licencias, Bonificaciones, Libranzas...): se
   CONCATENAN, cada elemento es un hecho distinto (fechas propias).
 - ``Porcentaje`` (Salud, FondoPension, Cesantias, FondoSP): debe ser igual en todos los recibos; si cambia
-  dentro del mes se detiene con un error claro (no se promedia en silencio).
+  dentro del mes se detiene con un error claro (no se promedia en silencio). En ``Cesantias`` solo lo aportan los recibos que pagan intereses.
 - ``FechasPagos`` [1..N]: una fecha por cada fecha de pago distinta (la entrega quien llama, desde paid_date).
 - Trabajador, Pago, Empleador: iguales en todos los recibos (si no, error que nombra el campo).
 - Totales: suma de los totales de cada recibo; ComprobanteTotal = Devengados - Deducciones.
@@ -149,12 +149,27 @@ def _fusionar_grupos(recibos, seccion, nombre, grupos):
     return resultado if hay else None
 
 
+def _fusionar_cesantias(recibos):
+    """``Cesantias`` del mes. El ``Porcentaje`` es el de los intereses: un recibo sin intereses (``PagoIntereses`` en cero, p. ej. el anual o la liquidación cuando ya se pagaron en la nómina, que sale con
+    porcentaje 0) no lo aporta, así que no choca con el de los que sí los pagan. Entre los que pagan intereses sigue siendo igual para todos; si ninguno paga, el de los recibos."""
+    nodos = [d.get('devengados', {}).get('Cesantias') for d in recibos if d.get('devengados', {}).get('Cesantias')]
+    if any(_dec(nodo.get('PagoIntereses')) for nodo in nodos):
+        nodos = [nodo if _dec(nodo.get('PagoIntereses')) else {campo: valor for campo, valor in nodo.items() if campo != 'Porcentaje'} for nodo in nodos]
+    acum = None
+    for nodo in nodos:
+        acum = _sumar_nodo('Cesantias', acum, nodo)
+    return acum
+
+
 def fusionar_devengados(recibos):
     salida = {}
     for nombre in UNICOS_DEVENGADOS:
-        acum = None
-        for datos in recibos:
-            acum = _sumar_nodo(nombre, acum, datos.get('devengados', {}).get(nombre))
+        if nombre == 'Cesantias':
+            acum = _fusionar_cesantias(recibos)
+        else:
+            acum = None
+            for datos in recibos:
+                acum = _sumar_nodo(nombre, acum, datos.get('devengados', {}).get(nombre))
         if acum is not None:
             salida[nombre] = acum
     transporte = _fusionar_transporte(recibos)
@@ -229,14 +244,14 @@ def fusionar_deducciones(recibos):
     return salida
 
 
-def fusionar_documento(recibos, fechas_pagos, periodo, periodo_nomina='5'):
+def fusionar_documento(recibos, fechas_pagos, periodo, periodo_nomina):
     """Devuelve el diccionario del documento mensual.
 
     :param recibos: lista de diccionarios de ``_collect_payslip_data()``, del MISMO empleado y mes.
     :param fechas_pagos: fechas de pago DISTINTAS ('AAAA-MM-DD'), una por pago (de paid_date).
     :param periodo: dict ``Periodo`` del documento (FechaIngreso, FechaLiquidacionInicio/Fin,
         TiempoLaborado, FechaRetiro?, FechaGen) -- lo decide quien llama (D3).
-    :param periodo_nomina: codigo del catalogo 5.5.1 ('5' = Mensual).
+    :param periodo_nomina: codigo del catalogo 5.5.1, el del calendario de pago del contrato (Q-77); vacio en la nota «Eliminar», que no lo lleva.
     """
     if not recibos:
         raise ErrorFusion('No hay recibos que fusionar.')
@@ -263,7 +278,9 @@ def fusionar_documento(recibos, fechas_pagos, periodo, periodo_nomina='5'):
                  if clave in ('numero_secuencia', 'lugar_generacion', 'proveedor_xml', 'empleador',
                               'trabajador', 'pago', 'codigo_qr', 'notas')}
     informacion = dict(base.get('informacion_general', {}))
-    informacion['PeriodoNomina'] = periodo_nomina
+    informacion.pop('PeriodoNomina', None)          # el de cada recibo no decide: manda el del documento
+    if periodo_nomina:
+        informacion['PeriodoNomina'] = periodo_nomina
     documento['informacion_general'] = informacion
     documento['periodo'] = dict(periodo)
     documento['fechas_pagos'] = sorted(set(str(f) for f in fechas_pagos))

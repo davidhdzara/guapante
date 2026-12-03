@@ -40,6 +40,7 @@ from odoo.tools.misc import format_amount, format_date
 
 from .hr_employee import (NE_EMPLEADO_GRUPO_AFILIACION, NE_EMPLEADO_PESTANA, NE_SUBTIPOS_TRABAJADOR_DIAN, NE_TIPOS_TRABAJADOR_DIAN,
                           NE_UBICACION_AJUSTES_PILA)
+from .res_company import NE_MEDIOS_CON_CUENTA, NE_MEDIOS_PAGO
 
 from ..services import (
     cune as cune_service,
@@ -281,6 +282,114 @@ class HrPayslip(models.Model):
                 recibo.l10n_co_ne_aviso_afiliacion = error.args[0]
                 continue
             recibo.l10n_co_ne_aviso_afiliacion = recibo._ne_texto_afiliacion([(recibo.employee_id.name, faltan)], ' ') if faltan else False
+
+    # ──────────────────────────────────────────────────────────────────
+    # Exoneración del art. 114-1 E.T.: UNA sola decisión por trabajador y mes, la misma para las reglas y la PILA
+    # ──────────────────────────────────────────────────────────────────
+    _NE_CODIGOS_IBC_114_1 = ('CO_IBC_SALARIAL', 'CO_IBC_REMUN', 'CO_IBC_PACTADOS', 'CO_IBC_INCAP', 'CO_IBC_SLN', 'CO_DIAS_SP', 'CO_DIAS_PARAF')
+
+    def _ne_valores_ibc_114_1(self, result_rules=None):
+        """Los acumuladores de IBC de este recibo: los del cálculo en curso (``result_rules``, al evaluar una regla) o los de sus líneas."""
+        self.ensure_one()
+        if result_rules is not None:
+            return {c: result_rules[c]['total'] if c in result_rules else 0.0 for c in self._NE_CODIGOS_IBC_114_1}
+        return {c: sum(self.line_ids.filtered(lambda l: l.code == c).mapped('total')) for c in self._NE_CODIGOS_IBC_114_1}
+
+    def _ne_otros_recibos_del_mes_114_1(self):
+        self.ensure_one()
+        return self.env['l10n.co.ibc.mensual']._recibos_del_mes(self.company_id, self.employee_id, self.date_to.replace(day=1)) - self
+
+    def _ne_salarial_del_mes_114_1(self, otros, actual):
+        """Lo salarial devengado en el mes (Ley 21/1982 art. 17: la base de parafiscales, recibo por recibo): este recibo y los demás confirmados del mes. Si el contrato del recibo cubre el mes entero, nunca menos
+        que su sueldo: la primera quincena no conoce la segunda (decisión del TL del 29-nov). Con ingreso o retiro a mitad de mes cuenta solo lo devengado, sin proyectar."""
+        self.ensure_one()
+        total = self._ne_ibc_parafiscales(actual['CO_IBC_SALARIAL'], actual['CO_DIAS_PARAF'])
+        for recibo in otros:
+            valores = recibo._ne_valores_ibc_114_1()
+            total += recibo._ne_ibc_parafiscales(valores['CO_IBC_SALARIAL'], valores['CO_DIAS_PARAF'])
+        total += (self | otros)._ne_salario_pagado_fuera()
+        inicio, fin = self.date_to.replace(day=1), fields.Date.end_of(self.date_to, 'month')
+        contrato = self.contract_id
+        if contrato.date_start <= inicio and (not contrato.date_end or contrato.date_end >= fin):
+            total = max(total, contrato.wage)
+        return total
+
+    def _ne_ibc_salud_del_mes_114_1(self, otros, actual):
+        """El ingreso base de salud del mes TAL COMO SALE en la línea de la PILA (el del consolidado: con el exceso no salarial del 40 %, piso, techo y la base de las licencias no remuneradas; en pesos enteros, como en el
+        archivo): el operador valida el campo 76 contra él (decisión del TL del 29-nov)."""
+        self.ensure_one()
+        de_otros = [recibo._ne_valores_ibc_114_1() for recibo in otros]
+
+        def suma(codigo):
+            return actual[codigo] + sum(v[codigo] for v in de_otros)
+        dias_mes = self._rule_parameter('l10n_co_dias_mes_comercial', self._ne_fecha_parametros())
+        dias = suma('CO_DIAS_SP')
+        factor = dias_mes / dias if self._ne_es_semanal() and dias > dias_mes else 1.0
+        incapacidades_y_sin_goce = (suma('CO_IBC_INCAP') + suma('CO_IBC_SLN')) * factor
+        return round(self._ne_ibc_limites(suma('CO_IBC_SALARIAL') * factor, incapacidades_y_sin_goce, suma('CO_IBC_REMUN') * factor, suma('CO_IBC_PACTADOS') * factor, int(min(dias, dias_mes)))
+                     + (self | otros)._ne_salario_pagado_fuera())
+
+    def _ne_exoneracion_114_1(self, result_rules=None):
+        """E.T. art. 114-1 para el trabajador de este recibo en su mes: ``False`` si quedan exonerados la salud patronal, el SENA y el ICBF; si no, el motivo (``'compania'``, ``'lectiva'``, ``'integral'``, ``'salarial'``
+        o ``'ibc_salud'``). Solo cuentan los pagos salariales (DIAN, conceptos 008380/2024 y 007196/2025); el salario integral nunca se exonera (MinSalud 201811600968251/2018); y con un ingreso base de salud del
+        tope o más (no salariales que pasan del 40 %) tampoco: la PILA exige «N» (Res. 2388/2016, anexo 2, num. 2.1.2.3.39; decisión del TL del 29-nov)."""
+        self.ensure_one()
+        compania = self.company_id
+        if not compania.l10n_co_ne_exoneration_1607:
+            return 'compania'
+        if self._ne_regimen_cotizante()['etapa'] == 'lectiva':      # H-F1-09: decisión del TL del 22-nov
+            return 'lectiva'
+        otros = self._ne_otros_recibos_del_mes_114_1()
+        if any((self | otros).contract_id.mapped('l10n_co_ne_integral_salary')):
+            return 'integral'
+        actual = self._ne_valores_ibc_114_1(result_rules)
+        fecha = self._ne_fecha_parametros()
+        if not compania._is_exonerado_parafiscales(self._ne_salarial_del_mes_114_1(otros, actual), fecha):
+            return 'salarial'
+        if not compania._is_exonerado_parafiscales(self._ne_ibc_salud_del_mes_114_1(otros, actual), fecha):
+            return 'ibc_salud'
+        return False
+
+    def _ne_exonerado_114_1(self, result_rules=None):
+        return not self._ne_exoneracion_114_1(result_rules)
+
+    _NE_REGLAS_114_1 = ('CO_SALUD_CIA', 'CO_SENA_CIA', 'CO_ICBF_CIA')
+
+    def _ne_exoneracion_huella(self):
+        """Lo que la exoneración lee de los otros recibos confirmados del mes (si cambian después de calcular, al confirmar se pide recalcular); ``None`` si el recibo no liquida salud patronal, SENA o ICBF, si la
+        compañía no usa la exoneración o si no hay otros confirmados: su huella no cambia."""
+        self.ensure_one()
+        if not (self.date_to and self.employee_id and self.company_id.l10n_co_ne_exoneration_1607 and self._ne_solo_colombia()
+                and set(self._NE_REGLAS_114_1) & set(self.struct_id.rule_ids.mapped('code'))):
+            return None
+        return sorted([r.id, bool(r.contract_id.l10n_co_ne_integral_salary)] + [round(v, 2) for v in r._ne_valores_ibc_114_1().values()] for r in self._ne_otros_recibos_del_mes_114_1()) or None
+
+    l10n_co_ne_aviso_exoneracion = fields.Char(
+        string='Aviso de exoneración de aportes', compute='_compute_ne_aviso_exoneracion',
+        help='Solo para las vistas: aviso (no bloquea) cuando el ingreso base de salud del mes quita la exoneración del art. 114-1 E.T., o cuando recibos anteriores del mes se calcularon exonerados y el mes ya no lo está.')
+
+    @api.depends('state', 'employee_id', 'contract_id', 'date_from', 'date_to', 'company_id', 'line_ids.code', 'line_ids.total')
+    def _compute_ne_aviso_exoneracion(self):
+        for recibo in self:
+            recibo.l10n_co_ne_aviso_exoneracion = False
+            if not (isinstance(recibo.id, int) and recibo.state in self._NE_ESTADOS_AVISO_AFILIACION and recibo.employee_id and recibo.contract_id and recibo.date_to
+                    and recibo.company_id.l10n_co_ne_exoneration_1607 and recibo._ne_solo_colombia() and recibo.line_ids.filtered(lambda l: l.code == 'CO_IBC_SALARIAL')):
+                continue
+            try:
+                motivo = recibo._ne_exoneracion_114_1()
+                avisos = []
+                if motivo == 'ibc_salud':
+                    avisos.append(_('%(empleado)s: el ingreso base de salud del mes, como va en la PILA (con lo no salarial que pasa del 40 %% y la base de las licencias no remuneradas), llega al tope de la exoneración (art. 114-1 E.T.) aunque lo '
+                                    'salarial no llega. No se exonera (la PILA exige «N», anexo 2 de la Res. 2388, num. 2.1.2.3.39): se causan salud empresa, SENA e ICBF.', empleado=recibo.employee_id.name))
+                if motivo in ('salarial', 'ibc_salud', 'integral'):
+                    sin_aportes = recibo._ne_otros_recibos_del_mes_114_1().filtered(
+                        lambda r: any(r.line_ids.filtered(lambda l: l.code == 'CO_IBC_SALARIAL').mapped('total')) and not any(r.line_ids.filtered(lambda l: l.code == 'CO_SALUD_CIA').mapped('total')))
+                    if sin_aportes:
+                        avisos.append(_('Este mes %(empleado)s no queda exonerado, pero %(recibos)s se calculó sin salud empresa, SENA e ICBF. La PILA los liquida sobre todo el mes; el ajuste contable de esos recibos se hace a mano.',
+                                        empleado=recibo.employee_id.name, recibos=', '.join('«%s»' % (r.number or r.name) for r in sin_aportes)))
+            except UserError as error:
+                avisos = [error.args[0]]
+            recibo.l10n_co_ne_aviso_exoneracion = ' '.join(avisos) or False
 
     _NE_CODIGOS_RECARGO_DOMINICAL = ('CO_HEDDF', 'CO_HRDDF', 'CO_HENDF', 'CO_HRNDF')
 
@@ -718,6 +827,7 @@ class HrPayslip(models.Model):
             ('renuncia', 'Renuncia Voluntaria'),
             ('mutuo_acuerdo', 'Mutuo Acuerdo'),
             ('fin_obra', 'Terminación de Obra o Labor'),
+            ('vencimiento_plazo', 'Vencimiento del plazo pactado'),
             ('muerte', 'Muerte del Trabajador'),
         ],
         string='Causa de Retiro',
@@ -843,10 +953,10 @@ class HrPayslip(models.Model):
     def _ne_embargos_calcular(self, salario_neto, smmlv, manual=0.0):
         """Total de embargos a descontar y su reparto por asignacion.
 
-        Misma logica que tenia la regla CO_EMBARGO en linea: cada embargo con
-        su tope (Art. 155/156 CST), en orden de prelacion, reducido hasta que
-        el remanente no baje del SMMLV (piso de minimo vital). El input manual
-        `manual` tambien respeta el piso; como no tiene juzgado, si excede lo
+        En orden de prelacion (alimentos, cooperativa, civil). Q-126: alimentos y cooperativa suman hasta el 50 % del
+        neto de ley entre todos (CST art. 156: «todo salario»); los civiles, la quinta parte del excedente sobre el
+        SMMLV entre todos y sin dejar el neto bajo el SMMLV (CST arts. 154 y 155). El input manual `manual` no pasa
+        del 50 %; como no tiene juzgado, si excede lo
         que reparten las asignaciones con tercero se rechaza (sin tercero no
         hay asiento por tercero).
         """
@@ -858,20 +968,26 @@ class HrPayslip(models.Model):
             key=lambda a: self._NE_PRIORIDAD_EMBARGO.get(a.other_input_type_id.code, 99))
         factor = self._rule_parameter('l10n_co_factor_embargo_civil', self._ne_fecha_parametros())
         pct = self._rule_parameter('l10n_co_pct_tope_embargo_alimentos', self._ne_fecha_parametros())
-        total = 0.0
+        total = usado_civil = usado_otros = 0.0
         filas = []
         for emb in ordenados:
             individual = emb._l10n_co_compute_embargo_amount(
                 salario_neto, smmlv, self.date_from,
-                factor_embargo_civil=factor, pct_tope_embargo_alimentos=pct)
-            espacio = max(0.0, (salario_neto - total) - smmlv)
-            aplicado = min(individual, espacio)
+                factor_embargo_civil=factor, pct_tope_embargo_alimentos=pct, fecha_hasta=self.date_to)
+            civil = emb.other_input_type_id.code == 'L10N_CO_EMBARGO_CIVIL'
+            if civil:
+                espacio = min(max(0.0, salario_neto - smmlv) * factor - usado_civil, (salario_neto - total) - smmlv)
+            else:
+                espacio = salario_neto * pct / 100.0 - usado_otros
+            aplicado = min(individual, max(0.0, espacio), emb._ne_falta_por_pagar())          # Q-117: con valor total, nunca más de lo que falta
             total += aplicado
+            usado_civil += aplicado if civil else 0.0
+            usado_otros += 0.0 if civil else aplicado
             filas.append({
                 'partner_id': emb.l10n_co_partner_id.id,
                 'attachment_id': emb.id, 'amount': aplicado})
         if manual and manual > 0:
-            manual_topado = min(manual, max(0.0, salario_neto - smmlv))
+            manual_topado = min(manual, max(0.0, salario_neto * pct / 100.0))
             if manual_topado > total + 0.005:
                 raise UserError(_(
                     'El ajuste manual de embargo (%(manual).2f) de la nomina '
@@ -940,7 +1056,8 @@ class HrPayslip(models.Model):
         solo sobre ese grupo. Alimentos/cooperativa: hasta el 50% del grupo y,
         si la orden alcanza prestaciones (Art. 344), hasta el 50% de ellas,
         limitado a la deuda si tiene monto total. La indemnizacion solo si la
-        orden la alcanza. Piso de minimo vital solo sobre el grupo salarial.
+        orden la alcanza. Q-126: alimentos y cooperativa suman hasta el 50 % entre
+        todos; el piso del SMMLV y la quinta parte son solo de los civiles.
         Devuelve (filas, disponible) con lo que queda por concepto.
         """
         self.ensure_one()
@@ -953,16 +1070,22 @@ class HrPayslip(models.Model):
         sal_ley = max(0.0, sal - legal)
         vac_ley = max(0.0, vac - max(0.0, legal - sal))
         base_grupo = sal_ley + vac_ley
-        usado_grupo = usado_ind = usado_pres = 0.0
+        usado_grupo = usado_ind = usado_pres = usado_civil = usado_otros = 0.0
         filas = []
         for emb in self._ne_liq_embargos_vigentes():
             con_ind = emb.l10n_co_alcanza_indemnizacion
             base = base_grupo + (ind if con_ind else 0.0)
             individual = emb._l10n_co_compute_embargo_amount(
                 base, smmlv, self.date_from,
-                factor_embargo_civil=factor, pct_tope_embargo_alimentos=pct)
-            espacio = max(0.0, (base - usado_grupo - usado_ind) - smmlv)
-            aplicado = min(individual, espacio)
+                factor_embargo_civil=factor, pct_tope_embargo_alimentos=pct, fecha_hasta=self.date_to)
+            civil = emb.other_input_type_id.code == 'L10N_CO_EMBARGO_CIVIL'
+            if civil:
+                espacio = min(max(0.0, base - smmlv) * factor - usado_civil, (base - usado_grupo - usado_ind) - smmlv)
+            else:
+                espacio = base * pct / 100.0 - usado_otros
+            aplicado = min(individual, max(0.0, espacio), emb._ne_falta_por_pagar())
+            usado_civil += aplicado if civil else 0.0
+            usado_otros += 0.0 if civil else aplicado
             en_grupo = min(aplicado, max(0.0, base_grupo - usado_grupo))
             en_ind = aplicado - en_grupo
             usado_grupo += en_grupo
@@ -971,8 +1094,7 @@ class HrPayslip(models.Model):
             if emb.other_input_type_id.code != 'L10N_CO_EMBARGO_CIVIL' \
                     and emb.l10n_co_alcanza_prestaciones and pres:
                 en_pres = max(0.0, min(pres * pct / 100.0 - usado_pres, pres - usado_pres))
-                if emb.has_total_amount:
-                    en_pres = min(en_pres, max(0.0, emb.remaining_amount - aplicado))
+                en_pres = min(en_pres, max(0.0, emb._ne_falta_por_pagar() - aplicado))          # salario y prestaciones juntos
                 usado_pres += en_pres
             filas.append({
                 'partner_id': emb.l10n_co_partner_id.id,
@@ -1036,15 +1158,18 @@ class HrPayslip(models.Model):
         self._ne_guardar_reparto('CO_LIQ_LIBRANZAS', filas)
         return sum(f['amount'] for f in filas)
 
+    # Reglas cuyo reparto por tercero se anota en la asignación salarial (pagado, saldo y cierre): libranzas y, desde Q-117, embargos.
+    _NE_CODIGOS_CON_SALDO = ('CO_LIBRANZAS', 'CO_LIQ_LIBRANZAS', 'CO_EMBARGO', 'CO_LIQ_EMBARGO')
+
     def _ne_filas_de_libranza(self, aplicadas):
-        """Cuotas de libranza de estos recibos (filas por tercero), ya aplicadas a la asignacion salarial o todavia no."""
+        """Cuotas de libranza y embargo de estos recibos (filas por tercero), ya aplicadas a la asignacion salarial o todavia no."""
         return self.env['l10n.co.payslip.tercero'].sudo().search([
-            ('slip_id', 'in', self.ids),
-            ('rule_code', 'in', ('CO_LIBRANZAS', 'CO_LIQ_LIBRANZAS')),
+            ('slip_id', 'in', self.ids), ('attachment_id', '!=', False),
+            ('rule_code', 'in', self._NE_CODIGOS_CON_SALDO),
             ('applied', '=', aplicadas)])
 
     def _ne_aplicar_libranzas(self, revertir=False):
-        """Refleja (o revierte) lo descontado en pagado y saldo pendiente."""
+        """Refleja (o revierte) lo descontado en pagado y saldo pendiente. Idempotente: solo toca las filas del otro estado."""
         signo = -1 if revertir else 1
         for row in self._ne_filas_de_libranza(aplicadas=revertir):
             att = row.attachment_id
@@ -1054,20 +1179,35 @@ class HrPayslip(models.Model):
                     att.l10n_co_saldo_pendiente + signo * (row.deferred - row.arrears_paid),
             })
             row.applied = not revertir
-            if row.rule_code == 'CO_LIQ_LIBRANZAS':
-                self._ne_cerrar_libranza_liquidada(att, revertir)
-                continue
-            if not revertir and att.has_total_amount and not att.remaining_amount \
-                    and att.state == 'open' and att.employee_count == 1:
-                att.action_done()
+            if revertir:
+                self._ne_reabrir_libranza(row)
+            elif row.rule_code == 'CO_LIQ_LIBRANZAS':
+                self._ne_cerrar_libranza_liquidada(row)
+            elif not att.no_end_date and att.total_amount - att.paid_amount <= 0 \
+                    and att.state == 'open' and att.employee_count == 1:          # ``no_end_date``: con fecha de fin, una sin total parece tenerlo (en 0)
+                self._ne_cerrar_libranza(row)
 
-    def _ne_cerrar_libranza_liquidada(self, att, revertir):
+    def _ne_cerrar_libranza(self, row):
+        """Q-115: el cierre que hace el módulo queda anotado en la fila, con la fecha de fin que tenía."""
+        att = row.attachment_id
+        row.write({'cerro_asignacion': True, 'fecha_fin_anterior': att.date_end})
+        att.action_done()
+
+    def _ne_reabrir_libranza(self, row):
+        """Q-115: al anular una fila, si el cierre lo hizo el módulo y vuelve a quedar saldo, la libranza se reabre con su fecha de fin. Un cierre a mano no se toca."""
+        att = row.attachment_id
+        cierre = row if row.cerro_asignacion else row.search([('attachment_id', '=', att.id), ('cerro_asignacion', '=', True)], limit=1)
+        # ``no_end_date`` y no ``has_total_amount``: el cierre le pone fecha de fin y con ella una libranza sin total parece tenerlo (en 0)
+        if not cierre or att.state != 'close' or (not att.no_end_date and att.total_amount - att.paid_amount <= 0):
+            return
+        att.action_open()
+        att.date_end = cierre.fecha_fin_anterior
+        cierre.cerro_asignacion = False
+
+    def _ne_cerrar_libranza_liquidada(self, row):
         """Al confirmar la liquidacion la libranza se cierra y deja constancia
         del saldo que el trabajador sigue debiendo a la entidad."""
-        if revertir:
-            if att.state == 'close':
-                att.action_open()
-            return
+        att = row.attachment_id
         debe = att.remaining_amount if att.has_total_amount else att.l10n_co_saldo_pendiente
         if debe > 0:
             att.message_post(body=_(
@@ -1075,7 +1215,21 @@ class HrPayslip(models.Model):
                 'trabajador queda debiendo ese valor directamente a la entidad.',
                 saldo=debe))
         if att.state == 'open':
-            att.action_done()
+            self._ne_cerrar_libranza(row)
+
+    def _ne_validar_reparto_de_libranza(self):
+        """Q-115: al confirmar, lo repartido por libranza tiene que ser lo que descuenta la línea; si no, la hoja quedó con un reparto viejo y se anotaría un pago que no se descontó."""
+        for recibo in self.filtered(lambda r: not r.credit_note):
+            filas = recibo._ne_filas_de_libranza(aplicadas=False)
+            for codigo in self._NE_CODIGOS_CON_SALDO:
+                linea = abs(sum(recibo.line_ids.filtered(lambda l: l.code == codigo).mapped('total')))
+                repartido = sum(filas.filtered(lambda f: f.rule_code == codigo).mapped('amount'))
+                if recibo.currency_id.compare_amounts(linea, repartido):
+                    raise UserError(_(
+                        'No se puede confirmar «%(recibo)s» de %(empleado)s: la línea «%(regla)s» (%(linea)s) no coincide con lo repartido entre las asignaciones salariales (%(repartido)s). Pulse «Calcular hoja» y vuelva a confirmar; si '
+                        'ajustó ese valor en el recibo, quite el ajuste y cambie la cuota en la asignación salarial.', recibo=recibo.number or recibo.name, empleado=recibo.employee_id.name,
+                        regla=', '.join(recibo.line_ids.filtered(lambda l: l.code == codigo).mapped('name')) or codigo,
+                        linea=format_amount(self.env, linea, recibo.currency_id), repartido=format_amount(self.env, repartido, recibo.currency_id)))
 
     def _ne_refrescar_ibc_mensual(self):
         """Recalcula el IBC consolidado de cada empleado/mes afectado (idempotente)."""
@@ -1138,10 +1292,20 @@ class HrPayslip(models.Model):
         # Cada recibo se calcula en el contexto de SU compania: los parametros (hr.rule.parameter,
         # por pais) y env.company salen de la compania del recibo, no de la activa en el selector.
         res = True
+        con_huella._ne_validar_novedad_libranza()       # H-F5-11
+        con_huella._ne_validar_novedad_de_ausencia()    # Q-112
         con_huella._ne_liq_validar_nomina_posterior()   # P0: una nómina no vuelve a pagar días que una liquidación confirmada cerró
+        con_huella._ne_validar_nomina_tras_cesantias()  # Q-78
+        con_huella._ne_validar_novedad_de_cesantias()   # Q-78
         con_huella._ne_rete_validar_secuencias()        # R-2: nada de la base puede calcularse después de la retención
         con_huella._ne_rete_validar_pendientes()        # R-2: el recibo que retiene por el mes exige confirmados los que suman antes que él
+        con_huella._ne_mes_validar_pendientes()         # cierre del mes: ídem para aportes y descuentos mensuales
         con_huella._ne_liq_validar_mes()                # P0: la liquidación sabe qué días del mes están pagados, o no se calcula
+        con_huella._ne_validar_periodo_de_cesantias()   # Q-78
+        con_huella._ne_validar_fondo_de_cesantias()     # Q-78
+        con_huella._ne_liq_validar_ces_anteriores()     # Q-134
+        self.env['l10n.co.payslip.tercero'].sudo().search([          # Q-115 y Q-117: un reparto de un cálculo anterior no sobrevive (la regla puede no volver a correr)
+            ('slip_id', 'in', con_huella.ids), ('rule_code', 'in', self._NE_CODIGOS_CON_SALDO), ('applied', '=', False)]).unlink()
         cifras_retencion = {}
         for company in self.company_id:
             recibos = self.filtered(lambda s, c=company: s.company_id == c).with_company(company)
@@ -1156,9 +1320,10 @@ class HrPayslip(models.Model):
             # cálculo y el diccionario que lee el gancho es siempre este.
             res = super(HrPayslip, recibos.with_context(ne_sugeridos=sugeridos, ne_retencion=cifras_retencion, ne_calculo=uuid.uuid4().hex)).compute_sheet()
             recibos._ne_registrar_ajustes(sugeridos)
-            recibos._ne_regenerar_conceptos()
+            recibos.with_context(ne_calculando=True)._ne_regenerar_conceptos()          # CC-12: la huella nueva aún no está guardada
         colombia._ne_validar_terceros_deducciones()
         con_huella._ne_rete_guardar_cifras(cifras_retencion)
+        con_huella._ne_liq_registrar_ces_anteriores()   # Q-134
         con_huella._ne_guardar_huella()                 # solo si TODO el calculo termino: un error antes de aqui deja la huella anterior
         return res
 
@@ -1176,15 +1341,17 @@ class HrPayslip(models.Model):
         related='struct_id.l10n_co_ne_conceptos_de_pago', string='La estructura usa «Conceptos de pago»', readonly=True)
     l10n_co_ne_oculta_pagina_novedades = fields.Boolean(compute='_compute_ne_oculta_pagina_novedades', string='Oculta la pestaña nativa de días y novedades')
 
-    @api.depends('struct_id', 'struct_id.l10n_co_ne_conceptos_de_pago')
+    @api.depends('struct_id', 'struct_id.l10n_co_ne_conceptos_de_pago', 'input_line_ids', 'input_line_ids.input_type_id')
     def _compute_ne_oculta_pagina_novedades(self):
         """«Conceptos de pago» reemplaza la pestaña nativa «Worked Days & Inputs», salvo en prima y liquidación: allí hay novedades cuyo código no es el de ninguna regla (CO_LIQ_INDEMNIZ,
         CO_VAC, CO_LIC_REM) y «Conceptos de pago» no las puede agregar."""
         conservan = self.env['hr.payroll.structure']
-        for xmlid in ('hr_payroll_structure_co_prima', 'hr_payroll_structure_co_liquidacion'):
+        for xmlid in ('hr_payroll_structure_co_prima', 'hr_payroll_structure_co_liquidacion', 'hr_payroll_structure_co_cesantias'):
             conservan |= self.env.ref('l10n_co_nomina_electronica.%s' % xmlid, raise_if_not_found=False) or conservan
         for slip in self:
-            slip.l10n_co_ne_oculta_pagina_novedades = slip.l10n_co_ne_usa_conceptos and slip.struct_id not in conservan
+            # Q-127: con una bonificación por retiro, la pestaña nativa queda para digitar la novedad del promedio mensual (no es el código de ningún concepto).
+            slip.l10n_co_ne_oculta_pagina_novedades = (slip.l10n_co_ne_usa_conceptos and slip.struct_id not in conservan
+                                                       and not slip.input_line_ids.filtered(lambda i: i.code == 'CO_BONIF_RET'))
     # E11 pieza 4a (.294, doc 74 §3): «Cálculo del salario» por secciones, de SOLO LECTURA (soporte de auditoría); se regenera junto a los conceptos.
     l10n_co_calculo_ids = fields.One2many(
         'l10n.co.payslip.calculo', 'slip_id', string='Cálculo del salario', copy=False,
@@ -1286,7 +1453,8 @@ class HrPayslip(models.Model):
             } for f in de_la_seccion]})
         total_devengado = sum(f['total'] for f in filas if f['seccion'] == 'devengados')
         total_deducciones = sum(f['total'] for f in filas if f['seccion'] == 'deducciones')
-        diferencia = self.company_id.currency_id.round(neto - total_devengado - total_deducciones)
+        consignado = sum(self._ne_pdf_lineas().filtered(lambda l: l.category_id.code == 'CES_FONDO').mapped('total'))          # Q-78
+        diferencia = self.company_id.currency_id.round(neto + consignado - total_devengado - total_deducciones)
         if abs(diferencia) < self.env['l10n.co.ne.documento']._NE_UMBRAL_CONCILIACION:
             diferencia = 0.0      # menos de un peso es redondeo (mismo umbral que la conciliación C4): no se imprime
         return {
@@ -1294,15 +1462,26 @@ class HrPayslip(models.Model):
             'total_devengado': total_devengado,
             'total_deducciones': total_deducciones,
             'neto': neto,
+            'consignado': consignado,
             'diferencia': diferencia,
         }
+
+    @api.model
+    def _ne_idioma_de_la_actualizacion(self):
+        """«es_CO» si está instalado; si no, otro español instalado; si no hay ninguno, el de quien ejecuta."""
+        instalados = [codigo for codigo, _nombre in self.env['res.lang'].get_installed()]
+        espanoles = ['es_CO'] + sorted(codigo for codigo in instalados if codigo.startswith('es_'))
+        return next((codigo for codigo in espanoles if codigo in instalados), self.env.lang)
 
     @api.model
     def _ne_generar_conceptos_pendientes(self):
         """Función de datos (corre en cada ``-u``): genera las filas de los recibos YA calculados de estructuras con «Conceptos de pago» que
         todavía no las tienen (los creados antes de .289 y los de una estructura recién activada). No recalcula ni cambia ningún valor: las
         filas son una vista de las líneas; un recibo hecho o pagado también las recibe, de solo lectura. Las de «Cálculo del salario» se regeneran además en los
-        recibos en borrador o en espera (H-QA-040)."""
+        recibos en borrador o en espera (H-QA-040).
+
+        Q-38: la actualización corre en inglés y las filas son texto guardado: se escriben en el español instalado."""
+        self = self.with_context(lang=self._ne_idioma_de_la_actualizacion())
         recibos = self.sudo().with_context(active_test=False).search([
             ('struct_id.l10n_co_ne_conceptos_de_pago', '=', True), ('line_ids', '!=', False), ('l10n_co_concepto_ids', '=', False)])
         recibos._ne_regenerar_conceptos()
@@ -1363,11 +1542,33 @@ class HrPayslip(models.Model):
         C-24: la huella del cálculo la escribe solo el cálculo (``_ne_guardar_huella``, que pasa por debajo de este método): cualquier otro ``write`` que la traiga se rechaza."""
         if 'l10n_co_ne_huella_calculo' in vals:
             self._ne_rechazar_huella_externa()
+        if 'l10n_co_ne_documento_id' in vals:          # Q-111
+            self._ne_exigir_enlace_libre(vals['l10n_co_ne_documento_id'])
+        if vals.get('state') in ('draft', 'verify'):          # .341: aquí pasan el botón, el lote, el asistente y cualquier escritura que vuelva editable un recibo
+            if self.env.context.get('ne_lote_conserva_reembolsados') and vals == {'state': 'verify'}:          # generar o confirmar el lote sigue con los demás; esta marca solo sirve para NO cambiar
+                siguen = self._ne_dejar_como_estan_los_reembolsados()
+                siguen -= siguen._ne_cerrados_con_asiento()          # Q-118: tampoco se reabre el que conserva su asiento
+                if siguen != self:
+                    return siguen.write(vals) if siguen else True
+            else:
+                self.filtered(lambda r: r.state not in ('draft', 'verify'))._ne_exigir_que_ningun_reembolso_lo_anule()
+                self._ne_cerrados_con_asiento()._ne_detener_por_asiento_conservado()          # Q-118
+        if vals.get('state') == 'cancel':          # .341: cancelar el recibo dejaría el reembolso restando solo (asiento, retención, PILA)
+            self.filtered(lambda r: r.state in ('done', 'paid'))._ne_exigir_cancelar_antes_su_reembolso(van_juntos=self)
+        if vals.get('state') in ('done', 'paid'):
+            self.filtered(lambda r: vals.get('credit_note', r.credit_note) and r.state not in ('done', 'paid'))._ne_exigir_recibo_que_respalde(van_juntos=self)
+        if vals.get('state') in ('draft', 'verify', 'cancel'):          # Q-115: por cualquier camino que saque un recibo de confirmado, su libranza se deshace
+            self.filtered(lambda r: r.state in ('done', 'paid'))._ne_solo_colombia()._ne_aplicar_libranzas(revertir=True)
         # Clase A (.335): un recibo de un documento mensual que pierde un pago (anular, borrador, cancelar, lote o cualquier otra escritura) no puede dejar enviable un XML que lo lleva.
         vigilados = self.filtered('l10n_co_ne_documento_id') if self._NE_CAMPOS_DEL_PAGO.intersection(vals) else self.browse()
         antes = {recibo.id: recibo.sudo()._ne_pagos_vigentes() for recibo in vigilados}
+        por_confirmar = (self.filtered(lambda r: r.credit_note and r.state not in ('done', 'paid'))
+                         if vals.get('state') in ('done', 'paid') else self.browse())
         res = super().write(vals)
         perdieron = vigilados.filtered(lambda r: not antes[r.id] <= r.sudo()._ne_pagos_vigentes())
+        for reembolso in por_confirmar:          # .340: el original queda igual, pero lo que paga ya no puede viajar
+            originales = reembolso.sudo().search(reembolso._ne_rete_mismo_pago() + [('credit_note', '=', False)])
+            perdieron |= originales._ne_reembolsos()[0].filtered('l10n_co_ne_documento_id').with_env(self.env)
         if perdieron:
             self.env['l10n.co.ne.documento']._ne_tras_perder_un_pago(perdieron)
         if ('input_line_ids' in vals and self._ne_comandos_cambian_novedades(vals['input_line_ids'])) or (
@@ -1376,6 +1577,321 @@ class HrPayslip(models.Model):
         return res
 
     _NE_CAMPOS_DEL_PAGO = frozenset({'state', 'paid_date', 'l10n_co_ne_fecha_pago_registrada'})
+
+    # ── Q-118: un recibo que conserva su asiento no se reabre ni se confirma otra vez ──
+    def _ne_cerrados_con_asiento(self):
+        """De ``self``, los recibos colombianos confirmados, pagados o cancelados que siguen ligados a un asiento."""
+        return self._ne_solo_colombia().filtered(lambda r: r.move_id and r.state not in ('draft', 'verify'))
+
+    def _ne_detener_por_asiento_conservado(self):
+        """El nativo solo crea el asiento si el recibo no tiene (``not slip.move_id``). Al cancelar, un asiento que no se puede borrar (periodo cerrado o diario inalterable) se reversa y el recibo sigue ligado a él:
+        confirmarlo otra vez lo dejaría sin contabilizar. La salida es un recibo nuevo, que además conserva la historia del anterior con su asiento y su reversión."""
+        if not self:
+            return
+        lineas = []
+        for recibo in self:
+            if recibo.state == 'cancel':
+                salida = _('Haga un recibo nuevo para el mismo periodo.')
+            elif recibo.state in ('done', 'paid'):
+                salida = _('Cancélelo primero; si después sigue con el asiento (periodo cerrado o diario inalterable), haga un recibo nuevo para el mismo periodo.')
+            else:
+                salida = _('No lo confirme: haga un recibo nuevo para el mismo periodo.')
+            lineas.append(_('«%(recibo)s» de %(empleado)s, ligado al asiento %(asiento)s. %(salida)s', recibo=recibo._ne_recibos_con_id(), empleado=recibo.employee_id.name,
+                            asiento=recibo.move_id.sudo().display_name, salida=salida))
+        raise UserError(_(
+            'Un recibo que conserva su asiento no se vuelve a borrador ni se confirma otra vez: no se crearía un asiento nuevo y la nómina quedaría sin contabilizar.\n%s', '\n'.join(lineas)))
+
+    # ── Lo anulado por un reembolso CONFIRMADO no viaja a la DIAN (.340, Q-96) ──
+    def _ne_huella_de_lineas(self, signo=1):
+        """Las líneas con valor del recibo como lista ordenada ``(código, total)``; con ``signo`` -1, las que tendría su reembolso."""
+        self.ensure_one()
+        return sorted((linea.code, float_round(signo * linea.total, precision_digits=2)) for linea in self.sudo().line_ids if not float_is_zero(linea.total, precision_digits=2))
+
+    def _ne_reembolsos(self):
+        """``(anulados, dudas)``: de ``self``, los recibos que un reembolso confirmado anuló, y un texto por cada reembolso confirmado del que NO se puede saber qué recibo anuló (quien arma o envía un XML se detiene con él).
+
+        Odoo no enlaza el reembolso con su original (``refund_sheet`` copia el recibo y niega sus líneas). Regla: un reembolso solo anula un recibo del mismo pago (empleado, compañía, contrato, estructura y fechas) creado
+        ANTES que él; si ese original se cancela y se hace otro, el nuevo no queda anulado. Y de esos, solo el que tenga exactamente sus líneas con el signo contrario (.341): si ninguno las tiene y alguno está confirmado
+        (reembolso modificado, o su original eliminado o recalculado), o si hay varios que las tienen, no alcanzan los reembolsos para todos y no coinciden en estado y fecha de pago, no se adivina. Un reembolso sin
+        confirmar no anula nada. Solo para el XML de nómina: la retención, la liquidación y la PILA siguen con su neteo."""
+        propios = self.filtered(lambda r: r.id and not r.credit_note and not r.l10n_co_ne_is_adjustment)
+        anulados, dudas = self.browse(), []
+        if not propios:
+            return anulados, dudas
+        recibos = self.sudo()
+        confirmados = ('done', 'paid')
+        reembolsos = recibos.search([('credit_note', '=', True), ('state', 'in', confirmados), ('employee_id', 'in', propios.employee_id.ids), ('company_id', 'in', propios.company_id.ids)], order='id')
+        if not reembolsos:
+            return anulados, dudas
+        pedidos = {tuple(valor for _campo, _op, valor in r._ne_rete_mismo_pago()) for r in propios}
+        por_pago = {}
+        for reembolso in reembolsos:
+            pago = tuple(valor for _campo, _op, valor in reembolso._ne_rete_mismo_pago())
+            if pago in pedidos:
+                por_pago[pago] = por_pago.get(pago, recibos.browse()) | reembolso
+        hallados, anulado_por = recibos.browse(), {}
+        for del_pago in por_pago.values():
+            libres = recibos.search(del_pago[:1]._ne_rete_mismo_pago() + [('credit_note', '=', False), ('l10n_co_ne_is_adjustment', '=', False)], order='id')
+            sueltos = del_pago.sorted('id')
+            por_lineas = {}
+            for reembolso in sueltos:
+                clave = tuple(reembolso._ne_huella_de_lineas(-1))
+                por_lineas[clave] = por_lineas.get(clave, recibos.browse()) | reembolso
+            for clave, gemelos in por_lineas.items():          # .341: si cada recibo con esas líneas tiene su reembolso posterior, quedan anulados todos y no hay nada que adivinar
+                candidatos = libres.filtered(lambda r: r.id < max(gemelos.ids) and tuple(r._ne_huella_de_lineas()) == clave).sorted('id')
+                sin_reembolso, usados, pares = candidatos.ids, recibos.browse(), {}
+                for reembolso in gemelos.sorted('id'):
+                    if sin_reembolso and sin_reembolso[0] < reembolso.id:
+                        pares[sin_reembolso[0]] = reembolso
+                        sin_reembolso = sin_reembolso[1:]
+                        usados |= reembolso
+                if candidatos and not sin_reembolso:
+                    hallados |= candidatos
+                    anulado_por.update(pares)
+                    libres -= candidatos
+                    sueltos -= usados
+            for reembolso in sueltos:
+                antes = libres.filtered(lambda r: r.id < reembolso.id).sorted('id')
+                posibles = antes.filtered(lambda r: r._ne_huella_de_lineas() == reembolso._ne_huella_de_lineas(-1))
+                if not posibles:          # .341: un recibo con otras líneas nunca se da por anulado
+                    if antes.filtered(lambda r: r.state in confirmados):
+                        dudas.append(_(
+                            'No se puede saber qué anula el reembolso «%(reembolso)s» de %(empleado)s (%(desde)s a %(hasta)s): sus líneas no son exactamente las contrarias de ningún recibo de ese pago (%(recibos)s). '
+                            '%(salida)s', reembolso=reembolso.number or reembolso.name, empleado=reembolso.employee_id.name, desde=reembolso.date_from, hasta=reembolso.date_to,
+                            recibos=antes._ne_recibos_con_id(), salida=self._ne_salida_de_la_duda(reembolso)))
+                    continue
+                if len(posibles) > 1:
+                    vigentes = posibles.filtered(lambda r: r.state in confirmados)
+                    if not vigentes:
+                        continue          # ninguno de ellos viaja
+                    if vigentes != posibles or len(set(posibles.mapped('paid_date'))) > 1:
+                        dudas.append(_(
+                            'No se puede saber qué recibo anuló el reembolso «%(reembolso)s» de %(empleado)s (%(desde)s a %(hasta)s): puede ser cualquiera de %(recibos)s. %(salida)s',
+                            reembolso=reembolso.number or reembolso.name, empleado=reembolso.employee_id.name, desde=reembolso.date_from, hasta=reembolso.date_to,
+                            recibos=posibles._ne_recibos_con_id(), salida=self._ne_salida_de_la_duda(reembolso)))
+                        continue
+                    posibles = posibles[-1:]
+                hallados |= posibles
+                anulado_por[posibles.id] = reembolso
+                libres -= posibles
+        propios_hallados = self & hallados.with_env(self.env)
+        pagados = propios_hallados.filtered(lambda r: r.sudo()._ne_figura_pagado())          # .341: un recibo pagado no se saca solo: se detiene y dice las dos salidas
+        dudas += [self._ne_freno_por_pagado(recibo.sudo(), anulado_por[recibo.id]) for recibo in pagados]
+        return propios_hallados - pagados, dudas
+
+    def _ne_figura_pagado(self):
+        """Estado «Pagado» o, confirmado, con fecha de pago según la fuente de la compañía (con «Pagos de Contabilidad», un pago conciliado con su neto: un cruce contra el asiento del reembolso no es un pago)."""
+        self.ensure_one()
+        return self.state == 'paid' or bool(self._ne_pagos_vigentes())
+
+    def _ne_freno_por_pagado(self, recibo, reembolso):
+        fuente = recibo.company_id.l10n_co_ne_fuente_fecha_pago
+        quitar = []
+        if recibo.state == 'paid':
+            quitar.append(_('pulse «Sin pagar» en %s', recibo._ne_recibos_con_id()))
+        if fuente == 'contabilidad' and recibo._ne_fechas_pagos_contables():
+            quitar.append(_('en Contabilidad, rompa la conciliación del pago con la línea del neto de su asiento'))
+        elif fuente == 'recibo' and recibo.state == 'done':
+            quitar.append(_('borre la fecha de pago del recibo («Fecha de cierre»)'))
+        if not quitar:          # neto 0 con fecha registrada a mano
+            quitar.append(_('quite la fecha de pago registrada en el recibo'))
+        return _(
+            'El recibo %(recibo)s de %(empleado)s (%(desde)s a %(hasta)s) tiene el reembolso %(reembolso)s confirmado, pero figura pagado: no se saca del XML ni se envía. Si NO se pagó: %(quitar)s. '
+            'Si SÍ se pagó y el trabajador devuelve el dinero, el pago se reporta y la devolución va aparte. %(devolver)s',
+            recibo=recibo._ne_recibos_con_id(), empleado=recibo.employee_id.name, desde=recibo.date_from, hasta=recibo.date_to, reembolso=reembolso._ne_recibos_con_id(), quitar=_(' y ').join(quitar),
+            devolver=reembolso._ne_en_este_orden(_('registre la devolución como «Reintegro» (descuento, con orden escrita del trabajador) en el siguiente recibo'), _('genere o envíe el XML')))
+
+    def _ne_recibos_con_id(self):
+        return ', '.join('«%s» (id %s)' % (r.number or r.name, r.id) for r in self)
+
+    def _ne_salida_de_la_duda(self, reembolso):
+        """Lo que sí destraba una duda: sin ese reembolso confirmado no hay nada que emparejar, y quien sabe qué se pagó cancela lo demás. Nunca se pide eliminar: borrar un recibo puede pasar el reembolso a otro."""
+        return reembolso._ne_en_este_orden(
+            _('si un recibo de ese pago no se pagó o tenía un valor mal, cancélelo sin eliminarlo y, si hace falta, haga el que corresponda; deje confirmado el que sí se pagó'), _('genere o envíe el XML'))
+
+    def _ne_en_este_orden(self, *despues):
+        """``self``: los reembolsos que estorban. La salida paso a paso, nombrándolos: «Sin pagar» (botón nativo) solo si alguno figura pagado, porque un recibo pagado no tiene «Cancelar»."""
+        pasos = []
+        pagados = self.filtered(lambda r: r.state == 'paid')
+        if pagados:
+            pasos.append(_('quite el pago de %s con su botón «Sin pagar»', pagados._ne_recibos_con_id()))
+        pasos.append(_('cancele %s con su botón «Cancelar» (administrador de nómina; con permiso de Contabilidad si tiene asiento)', self._ne_recibos_con_id()))
+        return _('En este orden: %s', ' '.join('%s) %s.' % (numero, paso) for numero, paso in enumerate(pasos + list(despues), 1)))
+
+    def _ne_reembolsos_que_lo_protegen(self, van_juntos=None):
+        """Los reembolsos por los que este recibo no se elimina ni vuelve editable (.341): sin él, o con otras líneas, uno de ellos pasaría a anular otro recibo idéntico sin avisar. Odoo no guarda el enlace, así que
+        cuenta todo reembolso sin cancelar, creado después del recibo, del mismo pago y con exactamente sus líneas en contrario. ``van_juntos``: reembolsos que se eliminan en la misma operación."""
+        self.ensure_one()
+        if not self.id or self.credit_note or self.l10n_co_ne_is_adjustment or not self._ne_solo_colombia():
+            return self.browse()
+        huella = self._ne_huella_de_lineas()
+        if not huella:
+            return self.browse()
+        reembolsos = self.sudo().search(self._ne_rete_mismo_pago() + [('credit_note', '=', True), ('state', '!=', 'cancel'), ('id', '>', self.id)], order='id')
+        if van_juntos:
+            reembolsos -= van_juntos.sudo()
+        return reembolsos.filtered(lambda r: r._ne_huella_de_lineas(-1) == huella)
+
+    def _ne_exigir_que_ningun_reembolso_lo_anule(self, van_juntos=None):
+        for recibo in self:
+            reembolsos = recibo._ne_reembolsos_que_lo_protegen(van_juntos)
+            if reembolsos:
+                salida = reembolsos._ne_en_este_orden(_(
+                    'decida sobre %s: si ese pago es real, consérvelo confirmado; si no, cancélelo (ya podrá volverlo a borrador o eliminarlo)', recibo._ne_recibos_con_id()))
+                raise UserError(_('No se puede eliminar ni volver a borrador %(recibo)s de %(empleado)s: tiene el reembolso %(reembolsos)s. %(salida)s',
+                                  recibo=recibo._ne_recibos_con_id(), empleado=recibo.employee_id.name, reembolsos=reembolsos._ne_recibos_con_id(), salida=salida))
+
+    def _ne_dejar_como_estan_los_reembolsados(self):
+        """Al generar o confirmar un lote: el recibo hecho o cancelado que un reembolso protege conserva su estado, su asiento y su fecha de pago, y queda nota en su historial. Devuelve los que sí cambian."""
+        conservan = self.browse()
+        for recibo in self.filtered(lambda r: r.state not in ('draft', 'verify')):
+            reembolsos = recibo._ne_reembolsos_que_lo_protegen()
+            if reembolsos:
+                conservan |= recibo
+                recibo._message_log(body=_(          # sin exigir correo a quien opera
+                    'El lote no cambió el estado de este recibo porque tiene el reembolso %(reembolsos)s. Solo si necesita cambiarlo: %(salida)s',
+                    reembolsos=reembolsos._ne_recibos_con_id(), salida=reembolsos._ne_en_este_orden(_('cambie este recibo desde su propia ficha'))))
+        return self - conservan
+
+    def _ne_exigir_cancelar_antes_su_reembolso(self, van_juntos):
+        """``self``: recibos confirmados que se van a cancelar. Con un reembolso confirmado, posterior y del mismo pago, que no vaya en la operación, se detiene (Odoo no guarda el enlace: cuenta el pago, no las líneas)."""
+        for recibo in self._ne_solo_colombia().filtered(lambda r: not r.credit_note and not r.l10n_co_ne_is_adjustment):
+            reembolsos = recibo.sudo().search(
+                recibo._ne_rete_mismo_pago() + [('credit_note', '=', True), ('state', 'in', ('done', 'paid')), ('id', '>', recibo.id)], order='id') - van_juntos.sudo()
+            if reembolsos:
+                raise UserError(_(
+                    'No se puede cancelar %(recibo)s de %(empleado)s: tiene el reembolso confirmado %(reembolsos)s, que quedaría restando solo. %(salida)s', recibo=recibo._ne_recibos_con_id(),
+                    empleado=recibo.employee_id.name, reembolsos=reembolsos._ne_recibos_con_id(), salida=reembolsos._ne_en_este_orden(_('cancele %s', recibo._ne_recibos_con_id()))))
+
+    def _ne_exigir_recibo_que_respalde(self, van_juntos):
+        """``self``: reembolsos que se van a confirmar. Cada uno necesita un recibo confirmado del mismo pago, creado antes que él, que no tenga ya su reembolso confirmado."""
+        def cubiertos(reembolsos, originales):
+            libres, total = sorted(originales.ids), 0
+            for numero in sorted(reembolsos.ids):
+                if libres and libres[0] < numero:
+                    libres, total = libres[1:], total + 1
+            return total
+
+        confirmados = ('done', 'paid')
+        for reembolso in self._ne_solo_colombia().sorted('id'):
+            del_pago = reembolso.sudo().search(reembolso._ne_rete_mismo_pago() + [('l10n_co_ne_is_adjustment', '=', False)])
+            originales = del_pago.filtered(lambda r: not r.credit_note and (r.state in confirmados or (r in van_juntos and r.state != 'cancel')))
+            otros = del_pago.filtered(lambda r: r.credit_note and r.id != reembolso.id and (r.state in confirmados or (r in van_juntos and r.id < reembolso.id)))
+            if cubiertos(otros | reembolso.sudo(), originales) <= cubiertos(otros, originales):
+                raise UserError(_(
+                    'No se puede confirmar el reembolso %(reembolso)s de %(empleado)s (%(desde)s a %(hasta)s): no hay un recibo confirmado anterior del mismo pago (empleado, contrato, estructura y fechas) que no tenga '
+                    'ya su reembolso. Cancele este reembolso, o confirme primero el recibo que devuelve.', reembolso=reembolso._ne_recibos_con_id(), empleado=reembolso.employee_id.name, desde=reembolso.date_from,
+                    hasta=reembolso.date_to))
+
+    # ── H-F5-11: la novedad «Libranzas» no descuenta ──
+    def _ne_validar_novedad_libranza(self):
+        """La libranza se descuenta desde la asignación salarial (beneficiario y tope, Ley 1527/2012): ninguna regla del módulo lee la novedad «Libranzas», que ya no se ofrece. Un recibo que la traiga con valor se
+        detiene, en lugar de dejar creer hecho un descuento que no se aplica. No se detiene si una regla propia de la estructura sí la lee (ahí el descuento se aplica), ni un reembolso (devuelve lo ya confirmado)."""
+        for recibo in self._ne_solo_colombia().filtered(lambda r: not r.credit_note):
+            entradas = recibo.input_line_ids.filtered(lambda e: e.code == 'CO_LIBRANZAS' and not float_is_zero(e.amount, precision_digits=2))
+            if entradas and not recibo.struct_id.rule_ids._ne_alguna_lee_la_novedad('CO_LIBRANZAS'):
+                raise UserError(_(
+                    'El recibo «%(recibo)s» de %(empleado)s tiene la novedad «Libranzas» por %(valor)s, que no descuenta nada. Registre la libranza como asignación salarial del empleado (tipo «Libranza», con su '
+                    'beneficiario) y quite la novedad del recibo. Si la novedad viene de una asignación salarial en curso de tipo «Libranzas», ciérrela también: mientras siga en curso, vuelve a aparecer en los recibos.', recibo=recibo.number or recibo.name, empleado=recibo.employee_id.name,
+                    valor=format_amount(self.env, sum(entradas.mapped('amount')), recibo.company_id.currency_id)))
+
+    # ── Q-112: los días de ausencia se toman solo de Ausencias ──
+    @api.model
+    def _ne_codigos_de_ausencia(self):
+        """Códigos de las novedades de días que son una ausencia: los que descuentan del sueldo por la línea de días o por las fechas de la ausencia."""
+        return _NOVEDAD_AUSENCIA_WORKED_DAYS_CODES | _NOVEDAD_AUSENCIA_CALENDARIO_CODES
+
+    def _ne_validar_novedad_de_ausencia(self):
+        """La novedad manual de días de ausencia paga la ausencia sin descontar el sueldo (o no descuenta nada): solo una ausencia aprobada descuenta. El recibo no se calcula ni se confirma, aunque una regla propia lea la novedad
+        (pagaría, pero tampoco descontaría). Un reembolso (devuelve lo ya confirmado) no se detiene."""
+        codigos = self._ne_codigos_de_ausencia()
+        for recibo in self._ne_solo_colombia().filtered(lambda r: not r.credit_note):
+            entradas = recibo.input_line_ids.filtered(lambda e: e.code in codigos and not float_is_zero(e.amount, precision_digits=2))
+            if entradas:
+                primera = entradas[0]
+                dias = sum(entradas.filtered(lambda e: e.code == primera.code).mapped('amount'))
+                raise UserError(_(
+                    'No se puede calcular ni confirmar «%(recibo)s» de %(empleado)s: tiene la novedad «%(novedad)s» por %(dias)s día(s). Los días de ausencia se toman solo de Ausencias: con la novedad se pagaría o no se '
+                    'descontaría el sueldo de esos días. Registre y apruebe la ausencia con sus fechas (si ya está, no la repita), quite la novedad y use «Recalcular la hoja entera». Si el periodo ya está pagado: el '
+                    'administrador de nómina cancela primero ese recibo (sin reembolso), después se registra la ausencia —si ya la había registrado sobre ese periodo, rechácela y regístrela de nuevo— y se hace un recibo nuevo.',
+                    recibo=recibo.number or recibo.name, empleado=recibo.employee_id.name, novedad=primera.input_type_id.name, dias='%g' % dias))
+
+    # ── «Reintegro» (.341): sin cuenta no se contabiliza a medias ──
+    def _ne_validar_cuentas_reintegro(self):
+        """Si la estructura contabiliza, cada línea de «Reintegro» necesita su cuenta en «Cuenta de débito» y la de crédito vacía (así el asiento cuadra con el devengado y con el descuento); si no, el nativo cuadraría
+        en silencio contra la cuenta por defecto del diario."""
+        for recibo in self._ne_solo_colombia():
+            lineas = recibo.line_ids.filtered(
+                lambda l: l.salary_rule_id.l10n_co_ne_dian_concept in ('Reintegro', 'ReintegroDed') and not float_is_zero(l.total, precision_digits=2))
+            if not lineas or not recibo.struct_id.rule_ids.with_company(recibo.company_id).filtered(lambda r: r.account_debit or r.account_credit):
+                continue
+            malas = lineas.salary_rule_id.with_company(recibo.company_id).filtered(lambda r: not r.account_debit or r.account_credit)
+            if malas:
+                raise UserError(_(
+                    'No se puede contabilizar %(recibo)s de %(empleado)s: ponga la cuenta de %(reglas)s (estructura «%(estructura)s», compañía «%(compania)s») en «Cuenta de débito» y deje vacía la de crédito, en '
+                    'Nómina > Configuración > Nómina Colombia > Cuentas Contables. La cuenta depende de la causa del reintegro; en un descuento el asiento la acredita.', recibo=recibo._ne_recibos_con_id(),
+                    empleado=recibo.employee_id.name, estructura=recibo.struct_id.name, compania=recibo.company_id.name, reglas=', '.join('«%s» (%s)' % (r.name, r.code) for r in malas)))
+
+    def _ne_validar_cuentas_de_descuentos(self):
+        """Q-43: en un descuento (valor negativo) el asiento acredita la cuenta de «Cuenta de débito» y debita la de «Cuenta de crédito». Con solo la de crédito el nativo lo lleva al débito y descuadra, y cuadra en
+        silencio contra la cuenta del diario: no se confirma."""
+        for recibo in self._ne_solo_colombia():
+            lineas = recibo.line_ids.filtered(lambda l: l.salary_rule_id._ne_es_descuento() and not float_is_zero(l.total, precision_digits=2))
+            malas = lineas.salary_rule_id.with_company(recibo.company_id).filtered(lambda r: r.account_credit and not r.account_debit)
+            if malas:
+                raise UserError(_(
+                    'No se puede contabilizar %(recibo)s de %(empleado)s: %(reglas)s son descuentos con la cuenta solo en «Cuenta de crédito» (estructura «%(estructura)s», compañía «%(compania)s»). Póngala en «Cuenta de '
+                    'débito» y deje vacía la de crédito, en Nómina > Configuración > Nómina Colombia > Cuentas Contables: en un descuento el asiento acredita esa cuenta.', recibo=recibo.number or recibo.name,
+                    empleado=recibo.employee_id.name, reglas=', '.join('«%s» (%s)' % (r.name, r.code) for r in malas), estructura=recibo.struct_id.name, compania=recibo.company_id.name))
+
+    @api.ondelete(at_uninstall=False)
+    def _ne_no_eliminar_lo_reembolsado(self):
+        self._ne_exigir_que_ningun_reembolso_lo_anule(van_juntos=self)
+
+    # ── Q-111: un recibo reportado no cambia de documento ni se borra ──
+    def _ne_documentos_que_lo_retienen(self):
+        """Los documentos mensuales que hoy retienen este recibo (ya viajó, o puede estar viajando, a la DIAN en ellos). Solo lectura."""
+        self.ensure_one()
+        return self.env['l10n.co.ne.documento']._ne_documentos_que_retienen(self)
+
+    def _ne_texto_documentos(self, documentos):
+        return ', '.join('«%s»' % nombre for nombre in documentos.sudo().mapped('display_name'))
+
+    def _ne_exigir_enlace_libre(self, nuevo):
+        """El enlace de un recibo que retiene la cadena de SU documento no se cambia ni se quita. Uno retenido por otra cadena (un caso ya dañado) sí puede soltarse del documento nuevo."""
+        for recibo in self.filtered(lambda r: r.l10n_co_ne_documento_id and r.l10n_co_ne_documento_id.id != nuevo):
+            retienen = recibo._ne_documentos_que_lo_retienen() & recibo.sudo().l10n_co_ne_documento_id._ne_cadena()
+            if retienen:
+                raise UserError(_(
+                    'El recibo «%(recibo)s» de %(empleado)s no puede cambiar de documento: está en %(documentos)s. Con el documento aceptado, desde el documento original, corríjalo con una nota de ajuste «Reemplazar» '
+                    '(sale sin él; «Eliminar» solo si es su único recibo y la cadena no ha dejado fuera otro recibo): queda libre cuando la DIAN acepte la nota.',
+                    recibo=recibo.display_name, empleado=recibo.employee_id.name, documentos=recibo._ne_texto_documentos(retienen)))
+
+    def _ne_exigir_que_ningun_documento_lo_retenga(self, que):
+        detalle = []
+        for recibo in self._ne_solo_colombia():
+            documentos = recibo._ne_documentos_que_lo_retienen()
+            if documentos:
+                detalle.append(_('«%(recibo)s» de %(empleado)s está en %(documentos)s', recibo=recibo.display_name, empleado=recibo.employee_id.name, documentos=recibo._ne_texto_documentos(documentos)))
+        if detalle:
+            raise UserError(_(
+                '%(que)s: %(detalle)s. Un recibo que ya viajó o puede estar viajando a la DIAN se conserva; queda libre cuando la DIAN acepte una nota de ajuste que ya no lo lleve, o rechace el envío.',
+                que=que, detalle='; '.join(detalle)))
+
+    @api.ondelete(at_uninstall=False)
+    def _ne_no_eliminar_lo_reportado(self):
+        self._ne_exigir_que_ningun_documento_lo_retenga(_('No se puede eliminar'))
+
+    def _ne_exigir_no_reembolsado(self):
+        """Lo anulado por un reembolso confirmado tampoco viaja por el ciclo por recibo (ni el propio reembolso)."""
+        reembolso = self.filtered('credit_note')[:1]
+        if reembolso:
+            raise UserError(_('«%s» es un reembolso: no se transmite a la DIAN.', reembolso.number or reembolso.name))
+        anulados, dudas = self._ne_reembolsos()
+        if anulados:
+            raise UserError(_('%s fue anulado por un reembolso confirmado: no se transmite a la DIAN.', ', '.join('«%s»' % (r.number or r.name) for r in anulados)))
+        if dudas:
+            raise UserError(' '.join(dudas))
 
     def _ne_pagos_vigentes(self):
         """Fechas de pago con las que este recibo puede ir en un XML: confirmado o pagado y con fecha según la fuente de la compañía. Vacío si no."""
@@ -1433,6 +1949,7 @@ class HrPayslip(models.Model):
         'employee_eps': ('employee_id', 'l10n_co_pila_eps_id'),
         'employee_afp': ('employee_id', 'l10n_co_pila_afp_id'),
         'employee_ccf': ('employee_id', 'l10n_co_pila_ccf_id'),
+        'employee_cesantias': ('employee_id', 'l10n_co_fondo_cesantias_id'),
         'company_arl': ('company_id', 'l10n_co_pila_arl_id'),
         'company_sena': ('company_id', 'l10n_co_sena_partner_id'),
         'company_icbf': ('company_id', 'l10n_co_icbf_partner_id'),
@@ -1445,10 +1962,24 @@ class HrPayslip(models.Model):
         'contract_educacion': ('contract_id', 'l10n_co_ne_educacion_partner_id'),
     }
 
-    def _ne_repartos_tercero(self, line):
+    _NE_ORIGENES_DE_VARIOS = ('distribution', 'liquidation_cesantias')
+
+    def _ne_contacto_del_empleado(self):
+        contacto = self.employee_id.work_contact_id
+        if not contacto:
+            raise UserError(_(
+                'No se puede generar el asiento de la nómina «%(nomina)s»: %(empleado)s no tiene contacto de trabajo, que es el '
+                'tercero de sus líneas. Complete el correo o el móvil de trabajo en su ficha para que se cree.',
+                nomina=self.display_name, empleado=self.employee_id.name))
+        return contacto
+
+    def _ne_repartos_tercero(self, line, origen=None):
         """[(partner, peso)] del tercero de una linea de nomina segun el
-        origen configurado en su regla. Sin tercero resoluble: UserError."""
-        origen = line.salary_rule_id.l10n_co_tercero_origen
+        origen configurado en su regla (``origen``: el del lado del asiento;
+        sin el, el de la cuenta por pagar). Sin tercero resoluble: UserError."""
+        origen = origen or line.salary_rule_id.l10n_co_tercero_origen
+        if origen == 'employee':
+            return [(self._ne_contacto_del_empleado(), 1.0)]
         if origen == 'distribution':
             filas = self.env['l10n.co.payslip.tercero'].sudo().search([
                 ('slip_id', '=', self.id), ('rule_code', '=', line.code)])
@@ -1468,6 +1999,13 @@ class HrPayslip(models.Model):
             return [(f.partner_id, f.amount) for f in filas]
         if origen == 'employee_ccf':
             return [(self.employee_id._ne_caja_compensacion(), 1.0)]
+        if origen == 'liquidation_cesantias':          # Q-134: el fondo con que quedó cada recibo anual, no el de la ficha
+            anteriores = self.sudo().l10n_co_ne_liq_ces_ids
+            sin_fondo = anteriores.filtered(lambda r: not r.l10n_co_ne_ces_fondo_id)
+            if sin_fondo or not anteriores:
+                raise UserError(_('No se puede contabilizar «%(recibo)s»: no se conoce el fondo de las cesantías anteriores que paga (%(anuales)s). Recalcule la liquidación.', recibo=self.display_name,
+                                  anuales=', '.join(sin_fondo.mapped('display_name')) or _('sin recibos anuales')))
+            return [(anual.l10n_co_ne_ces_fondo_id, anual.l10n_co_ne_ces_valor) for anual in anteriores]
         modelo, campo = self._NE_TERCERO_ORIGEN_CAMPO[origen]
         partner = self[modelo][campo]
         if not partner:
@@ -1499,6 +2037,15 @@ class HrPayslip(models.Model):
             con_cuenta = reglas.filtered(lambda r: r.account_debit or r.account_credit)
             nativa = con_cuenta.filtered(lambda r: r.code == 'NET')
             del_modulo = con_cuenta.filtered(lambda r: r.code in recibo._NE_NETO_CODES)
+            cuentas_neto = nativa.account_debit | nativa.account_credit
+            ajenas = (con_cuenta - nativa - del_modulo).filtered(lambda r: (r.account_debit | r.account_credit) & cuentas_neto)
+            if ajenas:          # Q-45: el neto se identifica por esa cuenta y el empleado (``_ne_lineas_del_neto``)
+                raise UserError(_(
+                    'La cuenta del neto de la estructura "%(estructura)s" de la compañía "%(compania)s" la usan también otras reglas: '
+                    '%(reglas)s. El neto se identifica por esa cuenta (botón «Pagar» y fecha de pago): ponga en esas reglas otra cuenta '
+                    '(Nómina > Configuración > Nómina Colombia > Cuentas Contables).',
+                    estructura=recibo.struct_id.name, compania=recibo.company_id.name,
+                    reglas=', '.join('«%s» (%s)' % (r.name, r.code) for r in ajenas)))
             if nativa and del_modulo:
                 raise UserError(_(
                     'La cuenta del neto está configurada en DOS reglas de la estructura "%(estructura)s" de la compañía '
@@ -1509,38 +2056,56 @@ class HrPayslip(models.Model):
                     nativa=nativa[0].code, nombre_nativa=nativa[0].name,
                     modulo=del_modulo[0].code, nombre_modulo=del_modulo[0].name))
 
+    def _ne_origen_y_tercero(self, line, account_id):
+        """Q-45: (origen, tercero) de la línea del asiento que ``line`` lleva a ``account_id``. El neto es del empleado (también al
+        agrupar por lote). Sin origen, el tercero del nativo. Con varios terceros (embargos, libranzas, cesantías anteriores) el
+        tercero es ``None``: la línea sale sola y ``_prepare_slip_lines`` la parte."""
+        if line.code == 'NET':
+            return 'employee', self._ne_contacto_del_empleado().id
+        origen = line.salary_rule_id.with_company(self.company_id)._l10n_co_origen_de_la_cuenta(account_id)
+        if not origen:
+            return False, line.partner_id.id
+        if origen in self._NE_ORIGENES_DE_VARIOS:
+            return origen, None
+        return origen, self._ne_repartos_tercero(line, origen)[0][0].id
+
+    def _prepare_line_values(self, line, account_id, date, debit, credit):
+        valores = super()._prepare_line_values(line, account_id, date, debit, credit)
+        if self._ne_solo_colombia():
+            origen, tercero = self._ne_origen_y_tercero(line, account_id)
+            if tercero is None:
+                valores['_ne_reparto'] = (line.id, origen)          # lo consume y lo quita ``_prepare_slip_lines``
+            else:
+                valores['partner_id'] = tercero
+        return valores
+
+    def _get_existing_lines(self, line_ids, line, account_id, debit, credit):
+        """Q-45: el nativo suma en una misma línea del asiento lo de igual nombre, cuenta, signo y analítica; en Colombia además
+        tiene que ser del mismo tercero (así el asiento por tercero sirve también agrupando por lote)."""
+        iguales = super()._get_existing_lines(line_ids, line, account_id, debit, credit)
+        if not self._ne_solo_colombia():
+            return iguales
+        tercero = self._ne_origen_y_tercero(line, account_id)[1]
+        if tercero is None:
+            return iter(())
+        return (e for e in iguales if '_ne_reparto' not in e and (e.get('partner_id') or False) == (tercero or False))
+
     def _prepare_slip_lines(self, date, line_ids):
         self._ne_validar_cuenta_neto()
-        new_lines = super()._prepare_slip_lines(date, line_ids)
+        self._ne_validar_cuentas_reintegro()
+        self._ne_validar_cuentas_de_descuentos()
         precision = self.company_id.currency_id.decimal_places
-        procesadas = []
-        for line in self.line_ids.filtered(lambda l: l.category_id):
-            regla = line.salary_rule_id
-            if not regla.l10n_co_tercero_origen or not line.total:
+        resultado = []
+        for entrada in super()._prepare_slip_lines(date, line_ids):
+            marca = entrada.pop('_ne_reparto', None)
+            if not marca:
+                resultado.append(entrada)
                 continue
-            cuenta = regla._l10n_co_cuenta_pasivo()
-            if not cuenta:
-                continue
-            if self.company_id.batch_payroll_move_lines:
-                raise UserError(_(
-                    'El asiento por tercero no es compatible con el ajuste '
-                    '"Agrupar líneas de asiento de nómina" (lote). '
-                    'Desactívelo para generar asientos de la nomina "%s".',
-                    self.display_name))
-            nombre = line.name if regla.split_move_lines else regla.name
-            candidatas = [
-                e for e in new_lines
-                if e['name'] == nombre and e['account_id'] == cuenta.id
-                and id(e) not in procesadas]
-            if not candidatas:
-                continue  # monto neteado a cero por el nativo
-            entrada = candidatas[0]
-            reparto = self._ne_repartos_tercero(line)
-            pesos = sum(p for _p, p in reparto)
+            reparto = self._ne_repartos_tercero(self.env['hr.payslip.line'].browse(marca[0]), marca[1])
+            pesos = sum(peso for _partner, peso in reparto)
             if not pesos:
+                resultado.append(entrada)
                 continue
-            posicion = new_lines.index(entrada)
-            nuevas = []
             acum_d = acum_c = 0.0
             for i, (partner, peso) in enumerate(reparto):
                 nueva = dict(entrada, partner_id=partner.id)
@@ -1554,10 +2119,8 @@ class HrPayslip(models.Model):
                     nueva['credit'] = round(entrada['credit'] * peso / pesos, precision)
                 acum_d += nueva['debit']
                 acum_c += nueva['credit']
-                nuevas.append(nueva)
-                procesadas.append(id(nueva))
-            new_lines[posicion:posicion + 1] = nuevas
-        return new_lines
+                resultado.append(nueva)
+        return resultado
 
     # ──────────────────────────────────────────────────────────────────
     # C-24: no se confirma un recibo cuyas líneas no corresponden a sus datos («hoja al día», doc 106 §13)
@@ -1580,9 +2143,9 @@ class HrPayslip(models.Model):
         return recibos
 
     def _ne_huella_calculo(self):
-        """La huella de los datos ACTUALES del recibo (``services.huella_calculo``). Datos propios del recibo que el cálculo lee: cabecera, salario del contrato (D1), novedades, días
+        """La huella de los datos ACTUALES del recibo (``services.huella_calculo``). Datos propios del recibo que el cálculo lee: cabecera, salario del contrato (D1), su clase de riesgo ARL efectiva (Q-60), novedades, días
         trabajados (las reglas de básico y de ausencias los leen), ajustes de la empresa, lo que la retención lee del mes (R-2: si cierra y los recibos confirmados) y las ausencias VALIDADAS del empleado que se cruzan con el periodo (D2; la cadena de prórrogas
-        anterior al periodo no entra). Fuera: parámetros, reglas, datos del empleado, el resto del contrato y los demás recibos anteriores (se resuelven con «Calcular hoja»)."""
+        anterior al periodo no entra) y, en una prima, lo que promedia del salario variable (CC-12: ``_ne_promedio_huella``). Fuera: parámetros, reglas, datos del empleado, el resto del contrato y los demás recibos anteriores (se resuelven con «Calcular hoja»)."""
         self.ensure_one()
         recibo = self.sudo()                 # solo se resumen valores: no depende de las reglas de acceso del usuario que calcula o confirma
         ausencias = self.env['hr.leave'].sudo().search([
@@ -1595,7 +2158,16 @@ class HrPayslip(models.Model):
             dias=[(d.work_entry_type_id.id, d.number_of_days, d.number_of_hours) for d in recibo.worked_days_line_ids],
             ajustes=[(a.salary_rule_id.id, a.quantity, a.rate, a.amount) for a in recibo.l10n_co_ajuste_ids],
             ausencias=[(a.id, a.request_date_from, a.request_date_to, a.holiday_status_id.id) for a in ausencias],
-            mes=recibo._ne_rete_huella())
+            mes=recibo._ne_rete_huella(),
+            promedio=recibo._ne_promedio_huella(),
+            aparte=recibo._ne_rete_aparte_huella(),
+            cesantias=recibo._ne_cesantias_huella(),
+            exoneracion=recibo._ne_exoneracion_huella(),
+            prima_tramos=recibo._ne_prima_tramos_huella(),
+            cierre_mes=recibo._ne_mes_huella(),
+            vac_variable=recibo._ne_vac_variable_huella(),
+            liq_fuera=recibo._ne_liq_fuera_huella(),
+            riesgo=bool(recibo.contract_id) and recibo.contract_id._ne_clase_riesgo_o_falso())
 
     def _ne_guardar_huella(self):
         """Guarda la huella de cada recibo. Escribe por debajo de ``HrPayslip.write`` (``super``): así la guarda que rechaza escrituras externas no depende de un contexto que un cliente RPC
@@ -1615,7 +2187,7 @@ class HrPayslip(models.Model):
             lineas.append(_('- «%(recibo)s» de %(empleado)s (%(desde)s a %(hasta)s)', recibo=r.number or r.name, empleado=r.employee_id.name, desde=r.date_from, hasta=r.date_to))
         raise UserError(_(
             'No se puede confirmar: la hoja de cálculo no está al día en %(cantidad)s recibo(s):\n%(recibos)s\n'
-            'Cambiaron sus novedades, ajustes, días trabajados, datos del recibo, el salario del contrato o las ausencias del periodo después del último cálculo, o la hoja se calculó antes de '
+            'Cambiaron sus novedades, ajustes, días trabajados, datos del recibo, el salario o la clase de riesgo ARL del contrato, las ausencias del periodo, los recibos confirmados del mes que deciden la exoneración de aportes o (en una prima) los recibos que promedia después del último cálculo, o la hoja se calculó antes de '
             'esta versión. Abra cada recibo, pulse «Calcular hoja», revise las líneas y vuelva a confirmar. «Recalcular la hoja entera» además rehace los días trabajados y descarta los que se '
             'hayan editado a mano.', cantidad=len(viejos), recibos='\n'.join(lineas)))
 
@@ -1625,19 +2197,38 @@ class HrPayslip(models.Model):
         temporal PRE-NOM al número del payslip en Odoo.
         """
         colombia = self._ne_solo_colombia()
+        colombia.filtered(lambda r: r.state in ('draft', 'verify'))._ne_validar_novedad_libranza()          # H-F5-11: también un recibo calculado antes de esta versión
+        colombia.filtered(lambda r: r.state in ('draft', 'verify'))._ne_validar_novedad_de_ausencia()       # Q-112: ídem
+        colombia.filtered(lambda r: r.state in ('draft', 'verify'))._ne_validar_novedad_de_cesantias()       # Q-78: ídem
         colombia._ne_validar_duracion_periodo()
         colombia._ne_validar_sin_solape()
         colombia._ne_validar_cuenta_neto()
+        colombia._ne_validar_cuentas_reintegro()
+        colombia._ne_validar_cuentas_retencion_aparte()          # Q-127
+        colombia._ne_validar_cuentas_de_descuentos()             # Q-43
+        colombia._ne_validar_cuentas_de_aportes_liquidacion()    # CC-06
+        colombia.filtered(lambda r: r.state in ('draft', 'verify'))._ne_validar_causa_cesantias()       # Q-78
+        colombia.filtered(lambda r: r.state in ('draft', 'verify'))._ne_validar_fondo_de_cesantias()       # Q-78
+        colombia._ne_validar_cuentas_de_cesantias()          # Q-78
+        colombia._ne_validar_cuentas_de_cesantias_anteriores()          # Q-134
+        colombia._ne_validar_cuenta_intereses_pagados()
         colombia._ne_validar_pacto_no_salarial()
+        colombia.filtered(lambda r: r.state in ('draft', 'verify'))._ne_validar_meses_del_variable()       # CC-12: solo si la compañía lo exige
         colombia._ne_validar_afiliaciones()       # H-F1-06: la afiliación completa, aun sin cuenta contable en las reglas
         sin_confirmar = colombia.filtered(lambda r: r.state in ('draft', 'verify'))
+        sin_confirmar.filtered('move_id')._ne_detener_por_asiento_conservado()          # Q-118: también el que ya estaba en borrador con su asiento
         sin_confirmar._ne_liq_validar_nomina_posterior()          # P0: no se paga dos veces lo que una liquidación confirmada cerró
+        sin_confirmar._ne_validar_nomina_tras_cesantias()         # Q-78
         sin_confirmar._ne_liq_validar_mes()                       # P0: la liquidación se comprueba otra vez al confirmar
+        sin_confirmar._ne_liq_validar_ces_anteriores()            # Q-134
         colombia._ne_validar_hoja_al_dia()        # C-24: despues de las anteriores y antes de crear el asiento o cambiar el estado
         colombia._ne_validar_dias_de_prestaciones()        # Q-19: prima o vacaciones compensadas en pesos exigen sus dias
         colombia._ne_validar_retencion_conjunto()  # R-2: la retencion del mes no ve los recibos que se confirman a la vez
+        colombia._ne_validar_prima_a_la_vez()      # Q-127: la retencion de la prima suma la del semestre
         colombia._ne_validar_retencion_incompleta()
         colombia._ne_validar_neto_no_negativo()
+        colombia.filtered(lambda r: r.state in ('draft', 'verify'))._ne_liq_validar_datos()          # liquidación: sin datos supuestos
+        colombia.filtered(lambda r: r.state in ('draft', 'verify'))._ne_validar_reparto_de_libranza()          # Q-115
         colombia._ne_validar_retencion_reembolso()
         res = super(HrPayslip, self).action_payslip_done()
         colombia._ne_aplicar_libranzas()
@@ -1709,7 +2300,7 @@ class HrPayslip(models.Model):
         if not documento:
             return documento
         return documento._ne_cadena().filtered(
-            lambda d: d.is_adjustment and d.adjustment_type == '1' and d.state in (False, 'invoice_rejected')
+            lambda d: d.is_adjustment and d.adjustment_type == '1' and d._ne_estado_ante_dian() in (False, 'invoice_rejected')
             and not d.is_being_sent and not d.incierto and not d.eliminado)[:1]
 
     def _ne_puede_registrar_dias(self):
@@ -1765,7 +2356,7 @@ class HrPayslip(models.Model):
         if confirmado:
             notas.append(_('El recibo está confirmado: no se recalculó la hoja ni cambió el asiento.'))
         for documento in self.l10n_co_ne_documento_id.sudo() | self._ne_nota_por_corregir():
-            if not documento.state and documento.xml_attachment_id:
+            if not documento._ne_estado_ante_dian() and documento.xml_attachment_id:
                 documento.write({'xml_attachment_id': False, 'cune': False, 'etapa': 'draft'})
                 notas.append(_('El XML generado de la nota de ajuste se descartó: genérelo de nuevo.') if documento.is_adjustment
                              else _('El XML generado del documento mensual se descartó: genérelo de nuevo.'))
@@ -1810,9 +2401,9 @@ class HrPayslip(models.Model):
                     o_hasta=otro.date_to, employee=slip.employee_id.name))
 
 
-    # Plantilla nativa de la colilla (hr_payroll): se resuelve SIEMPRE por xmlid, nunca "la primera" que devuelva la
+    # Plantilla de la colilla que propone «Enviar y Procesar» (Q-72: la del módulo, en español): se resuelve SIEMPRE por xmlid, nunca "la primera" que devuelva la
     # base (doc 53 §23.17, 8b / D-G).
-    NE_MAIL_TEMPLATE_XMLID = 'hr_payroll.mail_template_new_payslip'
+    NE_MAIL_TEMPLATE_XMLID = 'l10n_co_nomina_electronica.mail_template_comprobante_co'
     NE_REPORT_COMPROBANTE_XMLID = 'l10n_co_nomina_electronica.action_report_comprobante_pago'
     NE_MARCA_CORREO_COMPROBANTE = 'Comprobante de pago enviado por correo'
 
@@ -1873,6 +2464,7 @@ class HrPayslip(models.Model):
         if not correo_en_cola:
             raise UserError(_('La plantilla "%(plantilla)s" no generó el correo del comprobante de pago de "%(recibo)s".',
                               plantilla=template.display_name, recibo=referencia.display_name))
+        correo_en_cola._ne_un_solo_comprobante(template, adjunto, empleado.work_contact_id)
         for recibo in self:
             recibo.message_post(
                 body=_('%(marca)s a %(correo)s con la plantilla "%(plantilla)s".', marca=self.NE_MARCA_CORREO_COMPROBANTE,
@@ -1952,6 +2544,10 @@ class HrPayslip(models.Model):
         now = datetime.now(_pytz_timezone('America/Bogota'))
         company_nit, company_dv = self._ne_company_nit_dv()
         departamento_cia, municipio_cia = self._ne_codigos_ubicacion(company.partner_id, _('la compañía %s', company.name))
+        if not (company.partner_id.street or '').strip():
+            raise UserError(_(
+                'La compañía %(compania)s no tiene calle en su dirección (contacto «%(contacto)s»): el XML de nómina electrónica exige la dirección del empleador (Anexo V1.0, NIE038). Complete la calle en '
+                'Ajustes > Compañías (o en ese contacto) y vuelva a generar.', compania=company.name, contacto=company.partner_id.display_name))
 
         # AUD-DIAN-34 (2026-09-14): NumeroSecuenciaXML/@Numero debe ser
         # Prefijo+Consecutivo (ej. "NE00000001"), pero @Consecutivo debe
@@ -1959,12 +2555,8 @@ class HrPayslip(models.Model):
         # NIE011) -- l10n_co_ne_consecutive ya viene con el prefijo
         # incluido (lo arma ir.sequence.next_by_id()), asi que hay que
         # separarlos aqui para los 2 atributos.
-        ne_prefix = (
-            company.l10n_co_ne_adjust_prefix
-            if self.l10n_co_ne_is_adjustment
-            else company.l10n_co_ne_payroll_prefix
-        ) or ''
         ne_numero = self.l10n_co_ne_consecutive or ''
+        ne_prefix = company._ne_prefijo_del_numero(ne_numero, self.l10n_co_ne_is_adjustment)      # Q-114: el de pruebas o el de producción, según el número
         ne_consecutivo = (
             ne_numero[len(ne_prefix):]
             if ne_prefix and ne_numero.startswith(ne_prefix)
@@ -2032,7 +2624,7 @@ class HrPayslip(models.Model):
         data['pago'] = self._ne_pago()
         data['periodo'] = {
                 'FechaIngreso': str(contract.date_start) if contract.date_start else '',
-                'FechaRetiro': str(contract.date_end) if contract.date_end else '',
+                'FechaRetiro': self._ne_fecha_retiro(),
                 'FechaLiquidacionInicio': str(self.date_from),
                 'FechaLiquidacionFin': str(self.date_to),
                 # Anexo §8.3.1: 360/30; el día de ingreso cuenta (D19, David 2026-11-11).
@@ -2245,7 +2837,7 @@ class HrPayslip(models.Model):
     # nativo quedaba igual al básico. NO se enlazan las categorías (doble conteo del básico, y
     # DEV_SAL es la base del IBC/PILA/UGPP); se corrige el cálculo del campo nativo.
     # Cada estructura propia tiene su regla de neto; solo la general tiene "Total Devengados".
-    _NE_NETO_CODES = ('CO_NETO', 'CO_PRIMA_NETO', 'CO_LIQ_NETO', 'CO_BON_NETO')
+    _NE_NETO_CODES = ('CO_NETO', 'CO_PRIMA_NETO', 'CO_LIQ_NETO', 'CO_BON_NETO', 'CO_CES_NETO')
     _NE_BRUTO_CODES = ('CO_BRUTO',)
     _NE_BASICO_CODES = ('CO_BASICO', 'CO_LIQ_SALARIOS')     # prima y bonificacion no tienen linea de sueldo: basic_wage queda en el nativo
     # Lineas que Odoo agrega por defecto a cada estructura (BASIC/GROSS/NET); no son conceptos
@@ -2299,11 +2891,13 @@ class HrPayslip(models.Model):
         """Todos los recibos del MISMO pago que este: misma compañía, mismo empleado y misma primera fecha de pago
         (Frente 5, C2). No supone calendarios ni origen: quincena, prima, bonificación y liquidación pagadas el mismo
         día van juntas; pagadas otro día, aparte. Excluye notas de crédito y notas de ajuste por recibo (no son
-        pagos). Un recibo sin fecha de pago no pertenece a ningún grupo."""
+        pagos). Un recibo sin fecha de pago no pertenece a ningún grupo. Las cesantías anuales (Q-78) van solas: su fecha es la del devengo (31 de diciembre), no la de un pago."""
         self.ensure_one()
         fecha = self._ne_fecha_pago_o_falso()
         if not fecha:
             return self.browse()
+        if self._ne_fecha_de_devengo():
+            return self
         dominio = [('company_id', '=', self.company_id.id), ('employee_id', '=', self.employee_id.id),
                    ('state', 'in', ('done', 'paid')), ('credit_note', '=', False),
                    ('l10n_co_ne_is_adjustment', '=', False)]
@@ -2311,7 +2905,7 @@ class HrPayslip(models.Model):
             candidatos = self.search(dominio + [('paid_date', '=', fecha)])
         else:
             candidatos = self.search(dominio)
-        return candidatos.filtered(lambda s: s._ne_fecha_pago_o_falso() == fecha).sorted(
+        return candidatos.filtered(lambda s: not s._ne_fecha_de_devengo() and s._ne_fecha_pago_o_falso() == fecha).sorted(
             lambda s: (s.date_to, s.id))
 
     @api.model
@@ -2334,7 +2928,7 @@ class HrPayslip(models.Model):
                     'El recibo "%(recibo)s" (%(empleado)s) no tiene fecha de pago: registre la fecha de pago o '
                     'imprima su colilla individual.', recibo=recibo.display_name, empleado=recibo.employee_id.name)))
                 continue
-            clave = (recibo.company_id.id, recibo.employee_id.id, fecha)
+            clave = (recibo.company_id.id, recibo.employee_id.id, fecha, recibo._ne_fecha_de_devengo() and recibo.id)
             if clave in vistos:
                 continue
             vistos.add(clave)
@@ -2362,6 +2956,8 @@ class HrPayslip(models.Model):
         fsp = deducido('fsp')
         retencion = deducido('retencion')
         neto = self._ne_pdf_neto()
+        consignado = sum(lineas.filtered(lambda l: l.category_id.code == 'CES_FONDO').mapped('total'))          # Q-78: se paga al fondo, no al empleado
+        anterior = sum(lineas.filtered(lambda l: l.category_id.code == 'CES_PAGO_ANT').mapped('total'))          # Q-134: se paga ahora, se informó en diciembre
         return {
             'recibo': self,
             'origen': self.struct_id.name,
@@ -2374,7 +2970,9 @@ class HrPayslip(models.Model):
             'retencion': retencion,
             'otras_deducciones': deducciones - salud - pension - fsp - retencion,
             'neto': neto,
-            'diferencia': devengado - deducciones - neto,
+            'consignado': consignado,
+            'anterior': anterior,
+            'diferencia': devengado - deducciones - neto - consignado,
         }
 
     @api.depends('line_ids.total')
@@ -2423,7 +3021,7 @@ class HrPayslip(models.Model):
 
 
     def _ne_validar_cuenta_transferencia(self):
-        """H-021 (2026-11-09): única validación de "Transferencia exige cuenta bancaria".
+        """H-021 (2026-11-09) y Q-120: única validación de «los medios que pagan a una cuenta (consignación y transferencias) exigen la cuenta bancaria».
 
         Antes era un @api.constrains en hr.employee que corría en cada guardado y le impedía
         guardar un empleado nuevo (el método por defecto es Transferencia). La cuenta solo
@@ -2433,13 +3031,13 @@ class HrPayslip(models.Model):
         self.ensure_one()
         employee = self.employee_id
         metodo = employee._ne_medio_pago()
-        if metodo == '1' and not employee.bank_account_id:
+        if metodo in NE_MEDIOS_CON_CUENTA and not employee.bank_account_id:
             raise UserError(_(
                 'El empleado %(employee)s no tiene una Cuenta Bancaria configurada '
                 '(Información privada > Contacto privado) y el método de pago es '
-                'Transferencia Bancaria. Configure la cuenta o cambie el método de '
+                '«%(medio)s». Configure la cuenta o cambie el método de '
                 'pago antes de generar la nómina electrónica.',
-                employee=employee.name,
+                employee=employee.name, medio=dict(NE_MEDIOS_PAGO)[metodo],
             ))
 
     def _ne_pago(self):
@@ -2468,9 +3066,9 @@ class HrPayslip(models.Model):
 
         Metodo (l10n_co_ne_payment_method) se queda como el único campo propio de
         esta sección -- sin equivalente nativo verificado (no hay nada en
-        account.payment.method que mapee a los 3 códigos DIAN 1/2/10 de nómina).
+        account.payment.method que mapee a los códigos DIAN de la tabla 5.3.3.2).
 
-        Si el método es transferencia (código '1') y no hay bank_account_id:
+        Si el método paga a una cuenta (Q-120: 42, 45 o 47) y no hay bank_account_id:
         UserError explícito, nunca un Banco/NumeroCuenta vacíos enviados a la DIAN.
         """
         self.ensure_one()
@@ -2529,6 +3127,10 @@ class HrPayslip(models.Model):
         _name_parts = employee._l10n_co_nombre_dian()
         lugar_trabajo = self._ne_lugar_trabajo_partner()
         departamento_trabajo, municipio_trabajo = self._ne_codigos_ubicacion(lugar_trabajo, _('el lugar de trabajo de %s', employee.name))
+        if not (lugar_trabajo.street or '').strip():
+            raise UserError(_(
+                'La Dirección de Trabajo de %(empleado)s (contacto «%(contacto)s») no tiene calle: el XML de nómina electrónica la exige (Anexo V1.0, NIE053). Complete la calle de ese contacto, o elija otra '
+                '«Dirección de Trabajo» en la ficha del empleado, y vuelva a generar.', empleado=employee.name, contacto=lugar_trabajo.display_name))
         return {
             # H-F1-09 y H-F3-04: tipo y subtipo salen del CONTRATO del recibo (para el aprendiz el tipo se deriva con la tabla ``l10n_co_aprendiz_etapas``).
             # ``l10n_co_ne_aviso_tipo_trabajador`` avisa si la ficha dice otra cosa.
@@ -2648,22 +3250,24 @@ class HrPayslip(models.Model):
         return self.struct_id == self.env.ref(
             'l10n_co_nomina_electronica.hr_payroll_structure_co_liquidacion', raise_if_not_found=False)
 
+    def _ne_fecha_retiro(self):
+        """``FechaRetiro`` del XML (``''`` si no va): el último «Hasta» de las liquidaciones de contrato que van en ``self`` (los recibos del documento mensual, o el recibo en el XML por recibo). La fecha final
+        del contrato NO la decide: un término fijo que se prorroga la traería todos los meses. Una liquidación reembolsada no cuenta. Anexo Técnico V1.0, NIE003 (0-1): solo en el mes en que se presenta el
+        retiro; con varios, la última fecha."""
+        liquidaciones = self.filtered(lambda r: r._ne_es_liquidacion() and r.date_to and not r.credit_note)
+        liquidaciones -= liquidaciones.filtered(lambda r: r.state in ('done', 'paid'))._ne_reembolsos()[0]
+        return str(max(liquidaciones.mapped('date_to'))) if liquidaciones else ''
+
     def _ne_es_semanal(self):
         """El empleado se paga por semana (periodicidad nativa del contrato o, sin ella, la de su tipo de estructura)."""
         self.ensure_one()
         contrato = self.contract_id
         return (contrato.schedule_pay or contrato.structure_type_id.default_schedule_pay) == 'weekly'
 
-    # Anexo Técnico V1.0, tabla 5.5.1 «Periodo de Nómina»: 1 semanal, 2 decenal, 3 catorcenal, 4 quincenal, 5 mensual, 6 otro. El calendario de Odoo no tiene decenal.
-    _NE_PERIODO_NOMINA_POR_CALENDARIO = {'weekly': '1', 'bi-weekly': '3', 'semi-monthly': '4', 'monthly': '5'}
-
     def _ne_periodo_nomina(self):
-        """«PeriodoNomina» del XML (Q-17, .332): sale del calendario de pago del contrato (o, sin él, del de su tipo de estructura), no de los días del recibo:
-        un ingreso a mitad de mes o la segunda quincena de febrero no cambian la periodicidad. Cualquier otro calendario es «Otro». False si no hay ninguno."""
+        """«PeriodoNomina» del recibo: el de su contrato (``hr.contract._ne_periodo_nomina``). False sin contrato o sin calendario de pago."""
         self.ensure_one()
-        contrato = self.contract_id
-        calendario = contrato.schedule_pay or contrato.structure_type_id.default_schedule_pay
-        return bool(calendario) and self._NE_PERIODO_NOMINA_POR_CALENDARIO.get(calendario, '6')
+        return bool(self.contract_id) and self.contract_id._ne_periodo_nomina()
 
     def _ne_contar_dias(self, ini, fin):
         """Dias de [ini, fin] segun la periodicidad: SEMANAL = dias calendario (7 por semana; David 2026-11-14, valor del dia =
@@ -2718,13 +3322,14 @@ class HrPayslip(models.Model):
                 - self._ne_dia_comercial(fecha_ini, dias_mes) + 1)
 
     def _ne_retefuente_config(self):
-        """Configuracion de retencion en la fuente (l10n.co.retefuente.uvt) del anio de la
-        nomina (anio de _ne_fecha_parametros: la fecha de retiro en la liquidacion). Primero la de
+        """Configuracion de retencion en la fuente (l10n.co.retefuente.uvt) del anio del
+        «Hasta» de la nomina, el del mes en que se retiene (Q-24; en la liquidacion, la fecha de
+        retiro). Primero la de
         la compania del recibo; si no hay, la del anio sin compania propia (mismo criterio de
         siempre). Sin configuracion: UserError que nombra anio y compania -- antes las reglas
         de retencion se omitian en silencio y la nomina salia sin retencion (.167)."""
         self.ensure_one()
-        anio = str(self._ne_fecha_parametros().year)
+        anio = str(self.date_to.year)
         config = self.env['l10n.co.retefuente.uvt']._ne_config_del_anio(anio, self.company_id)
         if not config:
             raise UserError(_(
@@ -2747,6 +3352,9 @@ class HrPayslip(models.Model):
             raise UserError(_(
                 'La compañía "%(compania)s" no tiene definida la fuente de la fecha de pago. Elíjala en Ajustes > '
                 'Nómina > "Fuente de la fecha de pago".', compania=self.company_id.name))
+        devengo = self._ne_fecha_de_devengo()          # Q-78: las cesantías anuales se informan por devengo, el 31 de diciembre, con cualquiera de las dos fuentes
+        if devengo:
+            return [devengo]
         if fuente == 'recibo':
             if not self.paid_date:
                 raise UserError(_(
@@ -2789,13 +3397,52 @@ class HrPayslip(models.Model):
             return [registrada] if registrada else []
         return self._ne_fechas_pagos_contables()
 
+    # ── «Pagar» sin cuenta bancaria (efectivo o cheque) ──────────────
+    def action_register_payment(self):
+        """El nativo exige siempre una cuenta bancaria de confianza. Con un medio de pago que no paga a una cuenta (``NE_MEDIOS_CON_CUENTA`` no lo incluye: efectivo, cheque) se abre el mismo registro de pagos nativo con
+        las líneas del neto, con las demás condiciones del botón y sin pedir la cuenta; en efectivo propone el «Diario de pago en efectivo» de la compañía si está elegido. Con transferencia o consignación, nativo."""
+        sin_cuenta = self._ne_solo_colombia().filtered(lambda r: r.employee_id._ne_medio_pago() not in NE_MEDIOS_CON_CUENTA)
+        if not sin_cuenta:
+            return super().action_register_payment()
+        if sin_cuenta != self:
+            raise UserError(_('Pague por separado los recibos que van a una cuenta bancaria y los de efectivo o cheque. En efectivo o cheque: %s.', ', '.join(sin_cuenta.mapped('display_name'))))
+        if len(self.company_id) > 1:
+            raise UserError(_('Pague en una sola operación los recibos de una sola compañía.'))
+        pagados = self.filtered(lambda r: r.state == 'paid')
+        if pagados:
+            raise UserError(_('Solo se pagan recibos que no estén «Pagados»: %s.', ', '.join(pagados.mapped('display_name'))))
+        sin_publicar = self.filtered(lambda r: r.move_id.state != 'posted')
+        if sin_publicar:
+            raise UserError(_('Publique primero el asiento contable de: %s.', ', '.join(sin_publicar.mapped('display_name'))))
+        netas = self.env['account.move.line']
+        for recibo in self:
+            cuentas = recibo._ne_cuentas_del_neto()
+            if not cuentas or not all(cuentas.mapped('reconcile')):
+                raise UserError(_('La cuenta de la regla «Neto» (NET) de la estructura «%s» no está marcada como conciliable (o falta): complétela en Nómina > Configuración > Nómina Colombia > Cuentas Contables.',
+                                  recibo.struct_id.name))
+            netas |= self.env['account.move.line'].browse(recibo._ne_lineas_del_neto().filtered(lambda l: not l.reconciled).ids)
+        if not netas:
+            raise UserError(_('No queda neto por pagar en: %s.', ', '.join(self.mapped('display_name'))))
+        contexto = {'default_company_id': self.company_id.id, 'payment_consider_partner': True}
+        if len(self.employee_id) == 1:
+            contexto['default_partner_id'] = self.employee_id.work_contact_id.id
+        diario = self.company_id.l10n_co_ne_diario_pago_efectivo_id
+        if diario and all(r.employee_id._ne_medio_pago() == '10' for r in self):
+            contexto['default_journal_id'] = diario.id
+        return netas.action_register_payment(ctx=contexto)
+
+    def _ne_cuentas_del_neto(self):
+        """Cuenta(s) de la regla nativa ``NET`` de la estructura en la compañía del recibo."""
+        self.ensure_one()
+        nativas = self.struct_id.rule_ids.with_company(self.company_id).filtered(lambda r: r.code == 'NET')
+        return nativas.account_credit | nativas.account_debit
+
     def _ne_lineas_del_neto(self):
         """Línea(s) del asiento del recibo que son el neto del empleado (E-10, doc 64): las de la cuenta de la regla nativa ``NET`` de
         la estructura con el empleado como tercero (``work_contact_id``; el nativo solo lo pone a la línea de la regla ``NET``). Sin
         cuenta en ``NET`` (configuración anterior, cuenta en ``CO_NETO``) no hay línea del neto identificable: vacío."""
         self.ensure_one()
-        nativas = self.struct_id.rule_ids.with_company(self.company_id).filtered(lambda r: r.code == 'NET')
-        cuentas = nativas.account_credit | nativas.account_debit
+        cuentas = self._ne_cuentas_del_neto()
         if not cuentas:
             return self.move_id.line_ids.browse()
         contacto = self.employee_id.work_contact_id
@@ -2894,8 +3541,10 @@ class HrPayslip(models.Model):
                 previo.line_ids.filtered(lambda l: l.code == 'CO_VAC_COMP').mapped('total'))
         valor_dia = contract.wage / dias_mes
         compensados = compensado_dinero / valor_dia if valor_dia else 0.0
-        pendientes = max(0.0, causados - disfrutados - compensados)
+        externos = self._ne_liq_novedad('CO_LIQ_VAC_EXT') or 0.0          # disfrutadas o compensadas fuera del sistema
+        pendientes = max(0.0, causados - disfrutados - compensados - externos)
         return {
+            'externos': externos,
             'causados': causados, 'disfrutados': disfrutados,
             'compensados': compensados, 'pendientes': pendientes,
             'valor_dia': valor_dia,
@@ -2956,7 +3605,11 @@ class HrPayslip(models.Model):
     def _ne_liq_pagado_hasta(self):
         """El último «Hasta» que la liquidación da por pagado, o ``False``."""
         self.ensure_one()
-        return max(self._ne_liq_pagados().mapped('date_to'), default=False)
+        sistema = max(self._ne_liq_pagados().mapped('date_to'), default=False)
+        fecha, _salario, error = self._ne_liq_fuera_estado()
+        if error:
+            raise UserError(error)
+        return fecha or sistema
 
     def _ne_liq_dias_pendientes(self, fin, pagado_hasta):
         """Días comerciales del mes de ``fin`` que faltan por pagar. Se cuentan por diferencia: el 31 tras pagar hasta el 30 no vale otro día y el 28 de febrero completa el mes."""
@@ -2979,6 +3632,9 @@ class HrPayslip(models.Model):
                 raise UserError(encabezado + _(
                     'hay recibos confirmados que pagan días posteriores al retiro: %s. Reembólselos (y confirme el reembolso) o corrija la fecha de retiro.', posteriores._ne_liq_nombres()))
             siguiente = max(retiro.replace(day=1), contrato.date_start)
+            fuera = liq._ne_liq_fuera_estado()[0]
+            if fuera:
+                siguiente = max(siguiente, fuera + timedelta(days=1))
             for recibo in pagados:
                 if recibo.date_from > siguiente:
                     raise UserError(encabezado + _(
@@ -2995,23 +3651,47 @@ class HrPayslip(models.Model):
                 raise UserError(encabezado + _(
                     'ya hay una prima confirmada de ese semestre: %s. La liquidación calcula la prima desde el inicio del semestre y la pagaría otra vez. Reembólsela (y confirme el reembolso) antes de liquidar.',
                     primas._ne_liq_nombres()))
+            anual = self.env.ref('l10n_co_nomina_electronica.hr_payroll_structure_co_cesantias')
+            cesantias = self.sudo().search([
+                ('contract_id', '=', contrato.id), ('struct_id', '=', anual.id), ('state', 'in', ('done', 'paid')), ('credit_note', '=', False),
+                ('date_to', '>=', date(retiro.year, 1, 1)), ('date_to', '<=', date(retiro.year, 12, 31))]).filtered(lambda r: not r._ne_rete_reembolsado(self.browse()))
+            if cesantias:
+                raise UserError(encabezado + _(
+                    'ya hay un recibo de cesantías anuales confirmado de ese año: %s. La liquidación calcula las cesantías desde el 1 de enero y las pagaría otra vez. Reembólselo (y confirme el reembolso) antes de liquidar.',
+                    cesantias._ne_liq_nombres()))
 
     def _ne_liq_validar_nomina_posterior(self):
-        """El sentido inverso (P0): con una liquidación confirmada, una nómina general del mismo contrato no se calcula ni se confirma si paga días del mes del retiro hasta la fecha de retiro: ya los pagó
-        la liquidación o un recibo que ella restó."""
+        """El sentido inverso (P0 y Q-122): con una liquidación confirmada y no reembolsada del mismo contrato no se calcula ni se confirma (1) ningún recibo, de cualquier estructura, que empiece después del retiro;
+        (2) una nómina general que toque el mes del retiro: ya pagó esos días la liquidación o un recibo que ella restó; (3) una prima cuyo periodo contenga el retiro: la liquidación ya pagó la del semestre. Otro
+        recibo que empieza antes del retiro (una bonificación o comisiones causadas antes y pagadas después) pasa. Sin reembolsos ni recibos de ajuste."""
         general = self.env.ref('l10n_co_nomina_electronica.hr_payroll_structure_co_nomina')
         liquidacion = self.env.ref('l10n_co_nomina_electronica.hr_payroll_structure_co_liquidacion')
-        for recibo in self.filtered(lambda r: r.struct_id == general and r.contract_id and r.date_to and not r.credit_note and not r.l10n_co_ne_is_adjustment):
+        prima = self.env.ref('l10n_co_nomina_electronica.hr_payroll_structure_co_prima')
+        cesantias = self.env.ref('l10n_co_nomina_electronica.hr_payroll_structure_co_cesantias')
+        for recibo in self.filtered(lambda r: r.contract_id and r.date_from and r.date_to and not r.credit_note and not r.l10n_co_ne_is_adjustment):
             confirmadas = self.sudo().search([
                 ('contract_id', '=', recibo.contract_id.id), ('company_id', '=', recibo.company_id.id), ('struct_id', '=', liquidacion.id), ('state', 'in', ('done', 'paid')),
-                ('credit_note', '=', False), ('l10n_co_ne_is_adjustment', '=', False), ('date_to', '>=', recibo.date_from)])
+                ('credit_note', '=', False), ('l10n_co_ne_is_adjustment', '=', False), ('id', 'not in', recibo.ids)], order='date_to, id')
             for liq in confirmadas:
-                desde = max(liq.date_to.replace(day=1), recibo.contract_id.date_start)
-                if recibo.date_to >= desde and not liq._ne_rete_reembolsado(self.browse()):
-                    raise UserError(_(
-                        'No se puede calcular ni confirmar «%(recibo)s» de %(empleado)s: la liquidación %(liquidacion)s, ya confirmada, cerró los días del %(desde)s al %(hasta)s de ese contrato (los pagó '
-                        'ella o los recibos que restó) y se pagarían dos veces. Cancele este recibo; si hay que corregir, cancele primero la liquidación (o reembólsela y confirme ese reembolso).',
-                        recibo=recibo.number or recibo.name, empleado=recibo.employee_id.name, liquidacion=liq._ne_liq_nombres(), desde=desde, hasta=liq.date_to))
+                retiro = liq.date_to
+                desde = max(retiro.replace(day=1), recibo.contract_id.date_start)
+                if recibo.date_from > retiro:
+                    motivo = _('la liquidación %(liquidacion)s, ya confirmada, retiró ese contrato el %(retiro)s y este recibo empieza después.', liquidacion=liq._ne_liq_nombres(), retiro=retiro)
+                elif recibo.struct_id == general and recibo.date_to >= desde:
+                    motivo = _('la liquidación %(liquidacion)s, ya confirmada, cerró los días del %(desde)s al %(hasta)s de ese contrato (los pagó ella o los recibos que restó) y se pagarían dos veces.',
+                               liquidacion=liq._ne_liq_nombres(), desde=desde, hasta=retiro)
+                elif recibo.struct_id == prima and recibo.date_to >= retiro:
+                    motivo = _('la liquidación %(liquidacion)s, ya confirmada, pagó la prima del semestre hasta el retiro del %(retiro)s y se pagaría dos veces.', liquidacion=liq._ne_liq_nombres(), retiro=retiro)
+                elif recibo.struct_id == cesantias and recibo.date_to >= retiro:
+                    motivo = _('la liquidación %(liquidacion)s, ya confirmada, pagó las cesantías del año hasta el retiro del %(retiro)s y se pagarían dos veces.', liquidacion=liq._ne_liq_nombres(), retiro=retiro)
+                else:
+                    continue
+                if liq._ne_rete_reembolsado(self.browse()):
+                    continue
+                raise UserError(_(
+                    'No se puede calcular ni confirmar «%(recibo)s» de %(empleado)s: %(motivo)s Cancele este recibo. Si la liquidación fue un error, cancélela o reembólsela (y confirme ese reembolso); si la persona '
+                    'reingresó, cree un contrato nuevo; si es un lote, saque este recibo y registre la salida (fecha final del contrato).',
+                    recibo=recibo.number or recibo.name, empleado=recibo.employee_id.name, motivo=motivo))
 
     def _ne_liq_nombres(self):
         nombres = []
@@ -3151,17 +3831,6 @@ class HrPayslip(models.Model):
         for xmlid in ('hr_work_entry_type_co_festivo_trabajado', 'hr_work_entry_type_co_descanso_remunerado', 'hr_work_entry_type_co_ajuste_mes_comercial'):
             tipos |= self.env.ref('l10n_co_nomina_electronica.%s' % xmlid, raise_if_not_found=False) or tipos.browse()
         return tipos
-
-    def _ne_nombre_dias_de_asistencia(self):
-        """Nombre de la fila única «Asistencia» de «Conceptos de pago» (N2 «cu», 22-nov): el del TIPO «Asistencia» (WORK100), que Odoo traduce al idioma del usuario, sin importar
-        qué tipos junte la fila ni cuál sea la primera línea: el nombre de una línea de días puede ser el nativo con « (Half-Day)» (``hr_payslip_worked_days.py:49-53``) o el de
-        «Festivos trabajados»/«Descansos remunerados» si «Asistencia» no tiene días. Sin el tipo en la base (no hay desglose por fecha: ``_ne_tipos_dias_de_asistencia``) se usa
-        el texto traducible «Asistencia»."""
-        self.ensure_one()
-        try:
-            return self._ne_tipo_asistencia().name
-        except UserError:
-            return _('Asistencia')
 
     def _ne_ajustar_dias_por_asistencia(self, valores):
         """Rearma la lista de líneas de días que calculó el nativo (``valores``: diccionarios con ``work_entry_type_id``, ``sequence``,
@@ -4128,7 +4797,7 @@ class HrPayslip(models.Model):
         return (self._rule_parameter('l10n_co_ibc_min_smmlv', fecha) * self._rule_parameter('l10n_co_smmlv', fecha)
                 / self._rule_parameter('l10n_co_dias_mes_comercial', fecha) * dias)
 
-    def _ne_ibc_parafiscales(self, salarial, dias=0):
+    def _ne_ibc_parafiscales(self, salarial, dias=0, compensadas=0.0):
         """IBC de CCF, SENA e ICBF (.299, decisión del TL del 22-nov): SOLO lo salarial. Sin el excedente del 40%, sin el piso de 1 SMMLV y sin el techo
         de 25 SMMLV. Ley 21/1982 art. 17 («nómina mensual de salarios»: los pagos por los elementos integrantes del salario, más los descansos
         remunerados) y Ley 344/1996 art. 17 (los acuerdos sobre pagos que no constituyen salario, CST art. 128, y el auxilio de transporte no hacen parte de
@@ -4139,8 +4808,21 @@ class HrPayslip(models.Model):
         de la lectiva no paga parafiscales (``salarial`` = 0, sin piso). NO VERIFICADO: ninguna fuente fija esta base; es la decisión del TL."""
         self.ensure_one()
         if dias > 0 and self._ne_regimen_cotizante()['etapa'] == 'practica':
-            return max(salarial, self._ne_ibc_minimo(dias))
-        return salarial
+            return max(salarial, self._ne_ibc_minimo(dias)) + compensadas
+        if compensadas and self._ne_regimen_cotizante()['etapa'] == 'lectiva':
+            compensadas = 0.0
+        elif compensadas and self.contract_id.l10n_co_ne_integral_salary:          # Ley 789/2002 art. 49; Consejo de Estado, exp. 20527: al factor salarial, nunca al 100 %
+            compensadas = compensadas * self._rule_parameter('l10n_co_factor_integral_salary', self._ne_fecha_parametros())
+        return salarial + compensadas          # Q-08: las vacaciones compensadas (60r); el tope de la exoneración llama sin ellas
+
+    _NE_CODIGOS_COMPENSADAS = ('CO_LIQ_VACACIONES', 'CO_VAC_COMP')
+
+    def _ne_compensadas(self, result_rules=None):
+        """Vacaciones compensadas en dinero del recibo: las del cálculo en curso (``result_rules``) o las de sus líneas."""
+        self.ensure_one()
+        if result_rules is not None:
+            return sum(result_rules[c]['total'] for c in self._NE_CODIGOS_COMPENSADAS if c in result_rules)
+        return sum(self.line_ids.filtered(lambda l: l.code in self._NE_CODIGOS_COMPENSADAS).mapped('total'))
 
     def _ne_ibc_limites(self, salarial, incap, remuneracion, pactados, dias):
         """IBC del recibo con regla del 40%, techo (sin prorratear) y piso (prorrateado
@@ -4173,6 +4855,24 @@ class HrPayslip(models.Model):
                 '"%(nomina)s": la DIAN exige días enteros.',
                 company=self.company_id.name, valor=valor, nomina=self.display_name))
         return int(float_round(valor, precision_rounding=1.0, rounding_method=modo))
+
+    def _ne_completar_basico(self, datos):
+        """``Devengados/Basico`` es obligatorio (XSD V1.0.6: ``DiasTrabajados`` entero requerido SIN mínimo y ``SueldoTrabajado``; Anexo V1.0, NIE069 y NIE070: días efectivamente laborados en el periodo de pago y
+        sueldo por esos días). Si los ``datos`` del XML de ``self`` (un recibo, o los del documento mensual ya fusionados) no lo traen y NINGÚN recibo tiene días de sueldo (maternidad o incapacidad de todo el mes,
+        liquidación sin días por pagar, solo prima), va con 0 días y 0.00. NO VERIFICADO ante la DIAN, anexo NIE069/070, XSD sin mínimo. Si algún recibo sí tiene días de sueldo y no aporta el nodo, error claro
+        antes de tomar el consecutivo (nunca un ``ValueError`` del constructor del XML). La nota «Eliminar» no lleva devengados."""
+        devengados = datos.get('devengados')
+        if devengados is None or 'Basico' in devengados or (len(self) == 1 and self.l10n_co_ne_is_adjustment and self.l10n_co_ne_adjustment_type == '2'):
+            return
+        de_sueldo = (self.env.ref('l10n_co_nomina_electronica.hr_payroll_structure_co_nomina')
+                     | self.env.ref('l10n_co_nomina_electronica.hr_payroll_structure_co_liquidacion'))
+        con_dias = self.filtered(lambda r: (r.struct_id in de_sueldo or r.line_ids.filtered(lambda l: l.code in r._NE_BASICO_CODES)) and r._ne_dias_pagables() > 0)
+        if con_dias:
+            raise UserError(_(
+                'No se puede generar el XML de %(empleado)s: %(recibos)s tiene días de sueldo por pagar y ningún valor para «Devengados / Básico», que la DIAN exige (Anexo V1.0, NIE069 y NIE070). Revise la línea '
+                'del sueldo del recibo (valor mayor que cero y regla salarial con el concepto DIAN «Sueldo») y vuelva a calcularlo.', empleado=con_dias[:1].employee_id.name,
+                recibos=', '.join(_('«%(recibo)s» (%(desde)s a %(hasta)s)', recibo=r.number or r.name, desde=r.date_from, hasta=r.date_to) for r in con_dias)))
+        devengados['Basico'] = {'DiasTrabajados': '0', 'SueldoTrabajado': '0.00'}
 
     def _dev_basico_y_transporte(self, concept_lines, devengados):
         """Devengados: sueldo básico, transporte y viáticos."""
@@ -4337,8 +5037,8 @@ class HrPayslip(models.Model):
                 if detalle:
                     items = []
                     total_pago = sum(l.total for l in vac_comunes)
-                    for _leave, dias, ini, fin in detalle:
-                        pago = total_pago * (dias / dias_totales) if dias_totales > 0 else 0.0
+                    pagos = self._ne_pagos_por_ausencia(total_pago, detalle, dias_totales)          # Q-116: cada ausencia con su valor del día
+                    for (_leave, dias, ini, fin), pago in zip(detalle, pagos):
                         items.append({
                             'FechaInicio': str(ini),
                             'FechaFin': str(fin),
@@ -4570,15 +5270,13 @@ class HrPayslip(models.Model):
                 'AuxilioNS': '%.2f' % sum(l.total for l in aux_ns),
             }]
 
-        # Huelga Legal
+        # Huelga Legal: el nodo solo lleva fechas y días (Anexo Técnico de Nómina V1.0, NIE143 a NIE145: no hay campo de valor). Hoy no se informa desde una regla (Q-102: saldrá de las ausencias, con sus fechas).
         if 'HuelgaLegal' in concept_lines:
-            devengados['HuelgasLegales'] = [{
-                'FechaInicio': str(self.date_from),
-                'FechaFin': str(self.date_to),
-                'Cantidad': str(self._ne_dias_xml(sum(
-                    l.quantity for l in concept_lines['HuelgaLegal']
-                ))),
-            }]
+            raise UserError(_(
+                'El recibo «%(recibo)s» de %(empleado)s tiene valor en «Huelga Legal» (%(reglas)s) y la nómina electrónica no tiene dónde informarlo: de la huelga solo admite las fechas y los días (Anexo Técnico '
+                'V1.0, NIE143 a NIE145). Deje en 0 el importe de la regla y vuelva a calcular el recibo. El módulo todavía no informa los días de huelga desde una regla salarial.',
+                recibo=self.number or self.name, empleado=self.employee_id.name,
+                reglas=', '.join(sorted({'«%s», código %s' % (l.salary_rule_id.name, l.salary_rule_id.code) for l in concept_lines['HuelgaLegal']}))))
 
         # Otros conceptos salariales y no salariales
         otros_s = concept_lines.get('OtroConceptoS', [])
@@ -4793,6 +5491,7 @@ class HrPayslip(models.Model):
     def action_payslip_cancel(self):
         colombia = self._ne_solo_colombia()
         self._ne_rete_validar_anulacion(colombia)          # R-2: antes de reversar nada
+        colombia.filtered(lambda r: r.state in ('done', 'paid'))._ne_exigir_cancelar_antes_su_reembolso(van_juntos=self)          # .341: también antes de reversar
         colombia._ne_aplicar_libranzas(revertir=True)
         res = super().action_payslip_cancel()
         colombia._ne_refrescar_ibc_mensual()

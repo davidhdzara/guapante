@@ -138,29 +138,28 @@ class TestConceptosDePago(TransactionCase):
         self.assertEqual(self.env['l10n.co.payslip.concepto']._fields['rate']._digits, 'Payroll Rate',
                          'El campo del modelo conserva su precisión: el cambio es solo de presentación')
 
-    def test_la_primera_columna_es_el_concepto_el_nombre_y_la_segunda_la_regla_editable_solo_en_la_fila_nueva(self):
-        """Presentación (22-nov, decisión del TL tras el re-test de QA; doc 74 §19): la PRIMERA columna es «Concepto» (el nombre de la fila: en los días, «Asistencia»; el
-        widget de secciones la necesita visible) y la SEGUNDA «Regla», el selector (Many2one), editable solo en la fila nueva y requerida allí, solo en las novedades, con el dominio
-        de la estructura del recibo, las reglas que se alimentan de una novedad y las secciones de devengados o deducciones; el tipo de novedad queda como columna INVISIBLE (lo leen la
-        edición y los cálculos)."""
+    def test_la_primera_columna_es_el_concepto_editable_solo_en_la_fila_nueva_y_la_segunda_la_descripcion(self):
+        """Q-75: la PRIMERA columna es «Concepto» (la regla, Many2one), editable solo en la fila nueva, requerida allí en las novedades, con el dominio de la estructura del recibo, las reglas que se alimentan de una novedad y las secciones de
+        devengados o deducciones; la SEGUNDA, «Descripción» (el nombre de la fila; el widget de secciones pinta en ella los títulos), vacía donde repetiría el concepto; el tipo de novedad queda como columna INVISIBLE."""
         vista = self.env['hr.payslip'].get_view(view_type='form')
         arch = etree.fromstring(vista['arch'].encode('utf-8') if isinstance(vista['arch'], str) else vista['arch'])
         columnas = arch.xpath("//field[@name='l10n_co_concepto_ids']//list/field")
         visibles = [c.get('name') for c in columnas if not c.get('column_invisible')]
-        self.assertEqual(visibles[:2], ['name', 'salary_rule_id'], '«Concepto» primero y «Regla» segunda')
-        self.assertLess(visibles.index('salary_rule_id'), visibles.index('cuenta'))
+        self.assertEqual(visibles[:2], ['salary_rule_id', 'name'], '«Concepto» primero y «Descripción» segunda')
+        self.assertLess(visibles.index('name'), visibles.index('cuenta'))
         nombre = self._columna('name')
-        self.assertEqual(nombre.get('string'), 'Concepto')
+        self.assertEqual(nombre.get('string'), 'Descripción')
         self.assertEqual(nombre.get('widget'), 'section_and_note_text')
         self.assertFalse(nombre.get('optional'), 'Siempre visible: el widget de secciones la necesita')
-        self.assertFalse(nombre.get('invisible'), 'También en las calculadas y en los días: es lo que se lee como concepto')
+        self.assertEqual(nombre.get('invisible'), 'descripcion_repetida', 'Vacía solo donde repetiría el concepto')
         self.assertIn('calculado', nombre.get('readonly'))
         self.assertIn('dias', nombre.get('readonly'))
         regla = self._columna('salary_rule_id')
-        self.assertEqual(regla.get('string'), 'Regla')
+        self.assertEqual(regla.get('string'), 'Concepto')
         self.assertEqual(regla.get('readonly'), 'id', 'Solo se elige en la fila nueva')
         self.assertIn('not id', regla.get('required'), 'Requerida en la fila nueva')
-        self.assertEqual(regla.get('invisible'), "origen != 'novedad'", 'Solo en las novedades: en las calculadas repetiría el nombre y en los días no hay regla')
+        self.assertFalse(regla.get('invisible'), 'Se ve en toda fila con regla')
+        self.assertFalse(regla.get('optional'))
         dominio = regla.get('domain')
         for texto in ('parent.struct_id', 'l10n_co_ne_alimentada_por_novedad', 'l10n_co_ne_seccion_concepto'):
             self.assertIn(texto, dominio)
@@ -169,11 +168,37 @@ class TestConceptosDePago(TransactionCase):
         self.assertTrue(tipo.get('column_invisible'), 'La columna «Tipo de novedad» desaparece')
         self.assertFalse(tipo.get('optional'))
 
+    def test_la_descripcion_queda_vacia_si_repite_la_regla_en_el_idioma_del_usuario_o_en_el_del_empleado(self):
+        """Q-75: el nativo nombra la línea en el idioma del empleado; la fila calculada que se llama como su regla (en ese idioma o en el del usuario) no repite el nombre."""
+        self.env['res.lang']._activate_lang('fr_FR')
+        regla = self.env['hr.salary.rule'].search([('code', '=', 'CO_SALUD_EMP'), ('struct_id', '=', self.general.id)], limit=1)
+        en_ingles = regla.with_context(lang='en_US').name
+        en_frances = 'Santé de l’employé'
+        regla.with_context(lang='fr_FR').name = en_frances
+        recibo = self._recibo()
+        for del_empleado, del_usuario, nombre in (('fr_FR', 'en_US', en_frances), ('en_US', 'fr_FR', en_ingles)):
+            recibo.employee_id.lang = del_empleado
+            recibo.compute_sheet()
+            fila = self._fila(recibo, 'CO_SALUD_EMP')
+            self.assertEqual(fila.name, nombre, 'Premisa: la línea se nombra en el idioma del empleado')
+            self.assertTrue(fila.with_context(lang=del_usuario).descripcion_repetida, 'Empleado %s, usuario %s' % (del_empleado, del_usuario))
+        fila.with_context(ne_regenerar_conceptos=True).write({'name': 'Nombre propio'})
+        self.assertFalse(fila.descripcion_repetida, 'Un nombre distinto al de la regla se muestra')
+        recibo.employee_id.lang = 'fr_FR'
+        self.env['res.lang'].search([('code', '=', 'fr_FR')]).active = False
+        fila.invalidate_recordset(['descripcion_repetida'])
+        self.assertFalse(fila.descripcion_repetida, 'Con el idioma del empleado inactivo no se consulta y el recibo abre')
+        self.assertFalse(any(recibo.l10n_co_concepto_ids.filtered('display_type').mapped('descripcion_repetida')), 'Los títulos y las notas se ven')
+        agregada = self.Concepto.create({'slip_id': recibo.id, 'salary_rule_id': self.env['hr.salary.rule'].search(
+            [('code', '=', 'CO_BONIF_NOSAL'), ('struct_id', '=', self.general.id)], limit=1).id, 'amount': 80000.0})
+        self.assertFalse(agregada.descripcion_repetida, 'En una novedad la descripción se edita: se ve')
+
     def test_la_regla_se_alimenta_de_una_novedad_si_hay_un_tipo_con_su_mismo_codigo_y_la_estructura_general_es_uno_a_uno(self):
-        """Doc 74 §19: 38 de los 44 tipos tienen exactamente una regla de su mismo código en la estructura general; los otros 6 son de otras estructuras (liquidación y bonificación)
-        o de las asignaciones salariales y NO se ofrecen en la nómina general."""
+        """Doc 74 §19: cada tipo de novedad del módulo tiene exactamente una regla de su mismo código en la estructura general, salvo los de otras estructuras (liquidación y bonificación) o de las asignaciones
+        salariales, que NO se ofrecen en la nómina general."""
         Regla = self.env['hr.salary.rule']
-        tipos = self.env['hr.payslip.input.type'].search([])
+        propios = self.env['ir.model.data'].search([('module', '=', 'l10n_co_nomina_electronica'), ('model', '=', 'hr.payslip.input.type')]).mapped('res_id')
+        tipos = self.env['hr.payslip.input.type'].search([('id', 'in', propios)])          # H-F6-01: solo los del módulo; otras localizaciones instaladas traen sus tipos
         por_codigo = {}
         for tipo in tipos:
             por_codigo.setdefault(tipo.code, []).append(tipo)
@@ -187,10 +212,12 @@ class TestConceptosDePago(TransactionCase):
         self.assertTrue({'CO_LIQ_INDEMNIZ', 'CO_BON_VALOR', 'L10N_CO_EMBARGO_ALIMENTOS', 'L10N_CO_EMBARGO_CIVIL', 'L10N_CO_EMBARGO_COOPERATIVA', 'L10N_CO_LIBRANZA'} <= sin_regla,
                         'Los 6 tipos de otras estructuras o de las asignaciones no tienen regla en la general')
         ofrecidas = Regla.search([('struct_id', '=', self.general.id), ('l10n_co_ne_alimentada_por_novedad', '=', True)])
-        self.assertEqual(set(ofrecidas.mapped('code')), set(por_codigo) - sin_regla)
+        ausencias = {'CO_VAC', 'CO_LIC_REM', 'CO_LIC_NR', 'CO_INC_COMUN', 'CO_INC_LABORAL', 'CO_LIC_MAT', 'CO_LIC_PAT'}          # Q-112: se registran en Ausencias, no se agregan a mano
+        self.assertTrue(ausencias <= set(por_codigo) - sin_regla, 'Premisa: las siete tienen tipo y regla en la general')
+        self.assertEqual(set(ofrecidas.mapped('code')) & set(por_codigo), set(por_codigo) - sin_regla - ausencias)
         self.assertEqual(len(ofrecidas), len(set(ofrecidas.mapped('code'))), 'Una regla por código')
         no_ofrecidas = Regla.search([('struct_id', '=', self.general.id), ('l10n_co_ne_alimentada_por_novedad', '=', False)])
-        self.assertFalse(set(no_ofrecidas.mapped('code')) & set(por_codigo))
+        self.assertEqual(set(no_ofrecidas.mapped('code')) & set(por_codigo), ausencias)
         self.assertIn('CO_SALUD_EMP', no_ofrecidas.mapped('code'), 'La salud del empleado no se agrega a mano')
         self.assertIn('CO_BONIF_NOSAL', ofrecidas.mapped('code'))
         self.assertTrue(Regla.search([('code', '=', 'CO_BONIF_NOSAL')], limit=1).l10n_co_ne_alimentada_por_novedad)
@@ -263,75 +290,57 @@ class TestConceptosDePago(TransactionCase):
         deducciones = filas[list(filas.ids).index(secciones[1].id) + 1:]
         self.assertTrue(all(f.line_id.category_id.l10n_co_ne_seccion_concepto == 'deducciones' for f in deducciones if f.line_id))
 
-    def test_05_los_dias_trabajados_salen_bajo_el_sueldo_en_una_sola_fila_asistencia_solo_con_cantidad_y_unidad(self):
-        """Ajuste de David (22-nov, decisión del TL: opción B): el descanso remunerado NO se desagrega en «Conceptos de pago». Bajo el sueldo sale UNA fila de días,
-        «Asistencia», con la suma de asistencia + festivos trabajados + descansos remunerados + ajuste del mes comercial (los días pagados con el sueldo), solo con cantidad y
-        unidad. El desglose por fecha de E2a sigue en la pestaña de días trabajados."""
+    def _con_ausencia(self, recibo, dias=3.0):
+        """Una línea de días que no se paga con el sueldo, y las filas de nuevo."""
+        tipo = self.env['hr.work.entry.type'].create({'name': 'Ausencia de prueba %s' % recibo.id, 'code': 'PRUEBA_AUS_%s' % recibo.id})
+        linea = self.env['hr.payslip.worked_days'].create({'payslip_id': recibo.id, 'work_entry_type_id': tipo.id, 'number_of_days': dias, 'number_of_hours': dias * 7.0, 'sequence': 99})
+        self.Concepto._regenerar_de_recibos(recibo)
+        return linea
+
+    def test_05_los_dias_del_sueldo_no_se_repiten_en_una_fila_aparte(self):
+        """Q-64 (David, 27-nov): no hay fila «Asistencia»; los días pagados con el sueldo son la cantidad del «Sueldo Básico»."""
         recibo = self._recibo()
-        filas = recibo.l10n_co_concepto_ids
         sueldo = self._fila(recibo, 'CO_BASICO')
-        siguientes = filas[list(filas.ids).index(sueldo.id) + 1:]
-        dias = siguientes.filtered(lambda f: f.origen == 'dias')
-        self.assertTrue(dias, 'Premisa: el recibo trae líneas de días trabajados')
-        self.assertEqual(siguientes[0].origen, 'dias', 'La fila de días va JUSTO bajo el sueldo')
         tipos = recibo._ne_tipos_dias_de_asistencia()
         lineas = recibo.worked_days_line_ids.filtered(lambda w: w.work_entry_type_id in tipos and (w.number_of_days or w.number_of_hours))
         self.assertTrue(lineas, 'Premisa: hay líneas de asistencia')
-        asistencia = dias[0]
-        self.assertEqual(asistencia.quantity, sum(lineas.mapped('number_of_days')), 'La suma de los días pagados con el sueldo')
-        self.assertEqual(asistencia.quantity, sueldo.quantity, 'Es la cantidad del Sueldo Básico: la fila que lo representa')
-        self.assertEqual(asistencia.name, lineas[0].name or lineas[0].work_entry_type_id.name)
-        nombres = [(f.name or '').lower() for f in filas]
-        self.assertFalse([n for n in nombres if 'descanso' in n or 'ajuste mes' in n or 'festivo' in n], 'Sin el desagregado en esta pestaña')
-        for fila in dias:
-            self.assertEqual((fila.unidad, fila.amount, fila.total, fila.edita_cantidad, fila.edita_importe), ('dias', 0.0, 0.0, False, False))
-            self.assertTrue(fila.quantity or fila.worked_day_id.number_of_hours)
+        self.assertEqual(sueldo.quantity, sum(lineas.mapped('number_of_days')))
+        self.assertFalse(recibo.l10n_co_concepto_ids.filtered(lambda f: f.origen == 'dias'))
 
-    def test_05b_asistencia_y_descansos_remunerados_se_juntan_en_una_fila_y_las_ausencias_siguen_aparte(self):
-        """El caso de la captura de David: «Asistencia 11 días» y «Descansos remunerados 4 días» salían como DOS filas; ahora una sola «Asistencia» con 15. Una línea de
-        vacaciones NO se junta (es otro concepto). La pestaña de días trabajados no cambia."""
+    def test_05b_las_ausencias_siguen_en_su_fila_justo_bajo_el_sueldo(self):
         recibo = self._recibo()
-        ref = self.env.ref
-        asistencia = recibo._ne_tipo_asistencia()
-        descanso = ref('l10n_co_nomina_electronica.hr_work_entry_type_co_descanso_remunerado')
-        vacaciones = self.env['hr.work.entry.type'].search([('code', '=', 'CO_VAC')], limit=1)
-        recibo.worked_days_line_ids.unlink()
-        Dia = self.env['hr.payslip.worked_days']
-        valores = lambda tipo, dias, secuencia: {'payslip_id': recibo.id, 'work_entry_type_id': tipo.id, 'number_of_days': dias, 'number_of_hours': dias * 7.0, 'sequence': secuencia}
-        Dia.create([valores(asistencia, 11.0, 1), valores(descanso, 4.0, 2)] + ([valores(vacaciones, 3.0, 3)] if vacaciones else []))
-        self.Concepto._regenerar_de_recibos(recibo)
-        dias = recibo.l10n_co_concepto_ids.filtered(lambda f: f.origen == 'dias')
-        asistencias = dias.filtered(lambda f: f.quantity == 15.0)
-        self.assertEqual(len(asistencias), 1, 'UNA fila con 15 días: asistencia + descansos remunerados')
-        self.assertEqual(asistencias.name, asistencia.name)
-        self.assertFalse(dias.filtered(lambda f: 'descanso' in (f.name or '').lower()))
-        if vacaciones:
-            self.assertEqual(len(dias), 2, 'Asistencia y las vacaciones, cada una en su fila')
-            self.assertIn(3.0, dias.mapped('quantity'))
-        else:
-            self.assertEqual(len(dias), 1)
-        self.assertEqual(len(recibo.worked_days_line_ids), 2 + (1 if vacaciones else 0), 'La pestaña de días trabajados sigue desglosada')
+        linea = self._con_ausencia(recibo)
+        filas = recibo.l10n_co_concepto_ids
+        sueldo = self._fila(recibo, 'CO_BASICO')
+        siguiente = filas[list(filas.ids).index(sueldo.id) + 1]
+        self.assertEqual((siguiente.origen, siguiente.worked_day_id, siguiente.quantity, siguiente.unidad, siguiente.total), ('dias', linea, 3.0, 'dias', 0.0))
+        self.assertEqual(filas.filtered(lambda f: f.origen == 'dias'), siguiente)
+        self.assertIn(linea, recibo.worked_days_line_ids)
 
-    def test_05c_la_fila_unida_se_llama_asistencia_sin_importar_el_nombre_de_la_primera_linea(self):
-        """N2 «cu»: la fila unida tomaba el nombre de la PRIMERA línea de días (el nativo agrega « (Half-Day)»; si «Asistencia» no tiene días la primera es otro tipo). Siempre lleva el
-        nombre del tipo «Asistencia» (traducible), con las líneas en cualquier orden y con nombres explícitos de otro tipo."""
+    def _dias_de(self, recibo, xmlid, dias):
+        """Una línea de días de una ausencia del módulo en un recibo ya creado."""
+        return self.env['hr.payslip.worked_days'].create({
+            'payslip_id': recibo.id, 'work_entry_type_id': self.env.ref('l10n_co_nomina_electronica.%s' % xmlid).id, 'number_of_days': dias,
+            'number_of_hours': dias * 7.0, 'sequence': 99})
+
+    def _lineas_en_filas_de_dias(self, recibo):
+        return set(recibo.l10n_co_concepto_ids.filtered(lambda f: f.origen == 'dias').mapped('worked_day_id').ids)
+
+    def test_05c_la_fila_de_dias_de_una_ausencia_sobra_solo_si_su_concepto_pagado_muestra_los_mismos_dias(self):
+        """Q-64: con una fila pagada de los mismos días la fila de días no sale; sin valor (licencia no remunerada) o con otra cantidad, se queda."""
         recibo = self._recibo()
-        asistencia = recibo._ne_tipo_asistencia()
-        descanso = self.env.ref('l10n_co_nomina_electronica.hr_work_entry_type_co_descanso_remunerado')
-        festivo = self.env.ref('l10n_co_nomina_electronica.hr_work_entry_type_co_festivo_trabajado')
-        recibo.worked_days_line_ids.unlink()
-        Dia = self.env['hr.payslip.worked_days']
-        # el descanso va PRIMERO (secuencia menor) y con nombre explícito; «Asistencia» después; un festivo trabajado también se junta
-        Dia.create([
-            {'payslip_id': recibo.id, 'work_entry_type_id': descanso.id, 'number_of_days': 4.0, 'number_of_hours': 28.0, 'sequence': 1, 'name': 'Descansos remunerados'},
-            {'payslip_id': recibo.id, 'work_entry_type_id': festivo.id, 'number_of_days': 1.0, 'number_of_hours': 7.0, 'sequence': 2, 'name': 'Festivos trabajados'},
-            {'payslip_id': recibo.id, 'work_entry_type_id': asistencia.id, 'number_of_days': 10.0, 'number_of_hours': 70.0, 'sequence': 3}])
+        vacaciones = self._dias_de(recibo, 'hr_work_entry_type_co_vac', 3.0)
+        sin_pago = self._dias_de(recibo, 'hr_work_entry_type_co_lic_nr', 1.0)
+        recibo.compute_sheet()
+        pagada = self._fila(recibo, 'CO_VAC')
+        self.assertEqual((pagada.quantity, pagada.unidad), (3.0, 'dias'), 'Premisa: el concepto paga y muestra los 3 días')
+        self.assertTrue(pagada.total)
+        self.assertFalse(self._total(recibo, 'CO_LIC_NR'), 'Premisa: la licencia no remunerada no tiene valor')
+        self.assertEqual(self._lineas_en_filas_de_dias(recibo), {sin_pago.id})
+        self.assertIn(vacaciones, recibo.worked_days_line_ids, 'La pestaña de días trabajados la conserva')
+        vacaciones.number_of_days = 2.0                      # el concepto sigue mostrando 3: difieren
         self.Concepto._regenerar_de_recibos(recibo)
-        dias = recibo.l10n_co_concepto_ids.filtered(lambda f: f.origen == 'dias')
-        self.assertEqual(len(dias), 1)
-        self.assertEqual(dias.quantity, 15.0)
-        self.assertEqual(dias.name, asistencia.name)
-        self.assertEqual(recibo._ne_nombre_dias_de_asistencia(), asistencia.name)
+        self.assertEqual(self._lineas_en_filas_de_dias(recibo), {vacaciones.id, sin_pago.id})
 
     def test_06_los_totales_del_pie_salen_de_las_lineas_y_coinciden_con_las_filas(self):
         recibo = self._recibo()
@@ -434,6 +443,7 @@ class TestConceptosDePago(TransactionCase):
     # ── lo que NO se puede hacer ───────────────────────────────────────────────────────────────────────────────────────────────
     def test_11_las_filas_de_dias_secciones_y_calculadas_no_se_editan_ni_se_borran(self):
         recibo = self._recibo()
+        self._con_ausencia(recibo)
         dias = recibo.l10n_co_concepto_ids.filtered(lambda f: f.origen == 'dias')[:1]
         self.assertTrue(dias)
         with self.assertRaises(AssertionError):                            # el modificador readonly de la vista

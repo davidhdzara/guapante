@@ -5,23 +5,27 @@ retienen y no hay reintegros. Qué entra en la base sale del parámetro ``l10n_c
 autorización del administrador de nómina; ningún recibo colombiano se confirma con neto negativo. Valores a mano con la UVT 2026 (52.374): 12.000.000 mensuales retienen 642.432."""
 
 import re
-from datetime import date
+from datetime import date, timedelta
 from unittest.mock import patch
 
 from freezegun import freeze_time
 
 from odoo import Command
-from odoo.exceptions import UserError
+from odoo.exceptions import UserError, ValidationError
 from odoo.tests.common import TransactionCase, tagged
 
 NATIVO = 'odoo.addons.hr_payroll.models.hr_payslip.HrPayslip.action_payslip_done'
 PARAMETRO = 'l10n_co_retefuente_base_mes'
 BASE_APROBADA = {
     'categorias': ['DEV_SAL', 'VAC', 'INC', 'DEV_NOSAL'],
-    'reglas_excluidas': ['CO_AUX_TRANS', 'CO_AUX_ALIM', 'CO_VIATICOS_NOSAL', 'CO_DOTACION', 'CO_TELETRABAJO', 'CO_BONIF_RET', 'CO_INDEMNIZ'],
-    'reglas_adicionales_liquidacion': ['CO_LIQ_CESANTIAS', 'CO_LIQ_INT_CES'],
+    # Q-125 y Q-127: el auxilio de alimentación entra (E.T. arts. 206 y 387-1), las cesantías no se retienen en la liquidación (DUR 1625 art. 1.2.4.1.11) y la indemnización se retiene aparte.
+    'reglas_excluidas': ['CO_AUX_TRANS', 'CO_VIATICOS_NOSAL', 'CO_DOTACION', 'CO_TELETRABAJO', 'CO_BONIF_RET', 'CO_INDEMNIZ', 'CO_LIQ_INDEMNIZACION'],
+    'reglas_adicionales_liquidacion': [],
 }
-RETENCION_12M = 642432.0
+# CC-02: el mes en dos quincenas de 6.000.000 paga el fondo de solidaridad en el cierre (el mes pasa de 4 SMMLV aunque cada quincena no): la misma cifra del mensual de abajo.
+RETENCION_12M = 617232.0
+# Q-125: un mensual de 12.000.000 paga fondo de solidaridad (1 % = 120.000) y se resta con la pensión: 8.190.000 = 156,3753 UVT; (156,3753 - 150) x 28 % + 10 = 11,7851 UVT x 52.374 = 617.232.
+RETENCION_12M_MENSUAL = 617232.0
 
 
 @tagged('post_install', '-at_install')
@@ -90,7 +94,8 @@ class TestRetefuenteMes(TransactionCase):
 
     def _aportes(self, *recibos):
         """Salud y pensión del trabajador efectivamente descontadas en ``recibos`` (códigos de la nómina, escritos a mano)."""
-        return {'aporte_salud': -sum(self._total(r, 'CO_SALUD_EMP') for r in recibos), 'aporte_pension': -sum(self._total(r, 'CO_PENSION_EMP') for r in recibos)}
+        # Q-125: el fondo de solidaridad pensional se resta junto con la pensión (E.T. art. 55).
+        return {'aporte_salud': -sum(self._total(r, 'CO_SALUD_EMP') for r in recibos), 'aporte_pension': -sum(self._total(r, 'CO_PENSION_EMP') + self._total(r, 'CO_FSP') for r in recibos)}
 
     def _ausencia(self, contrato, xmlid, desde, hasta):
         ausencia = self.env['hr.leave'].create({
@@ -155,7 +160,7 @@ class TestRetefuenteMes(TransactionCase):
     # ── el cálculo del mes ───────────────────────────────────────────
     def test_mensual_retiene_el_mes_completo(self):
         recibo = self._recibo(self._contrato(periodicidad='monthly'), date(2026, 9, 1), date(2026, 9, 30))
-        self.assertAlmostEqual(self._total(recibo, 'CO_RETEFUENTE'), -RETENCION_12M, delta=1.0)
+        self.assertAlmostEqual(self._total(recibo, 'CO_RETEFUENTE'), -RETENCION_12M_MENSUAL, delta=1.0)
         self.assertAlmostEqual(self._total(recibo, 'CO_RETEFUENTE_BASE_GROSS'), 12000000.0, delta=1.0)
         self.assertEqual(recibo.l10n_co_ne_rete_faltante, 0.0)
 
@@ -190,9 +195,12 @@ class TestRetefuenteMes(TransactionCase):
 
     def test_las_comisiones_de_la_segunda_quincena_entran_en_el_mes(self):
         contrato = self._contrato()
-        self._hecho(self._primera(contrato))
+        primera = self._hecho(self._primera(contrato))
         segunda = self._segunda(contrato, novedades=[('CO_COMISIONES', 3000000.0)])
-        self.assertAlmostEqual(-self._total(segunda, 'CO_RETEFUENTE'), self._oraculo(segunda, 15000000.0, 15000000.0), delta=1.0)
+        aportes = self._aportes(primera, segunda)
+        # Q-125 y CC-02: el mes (15.000.000, sobre 4 SMMLV) paga fondo de solidaridad del 1 % = 150.000 en el cierre, que se resta con la pensión.
+        self.assertAlmostEqual(aportes['aporte_pension'], 15000000.0 * 0.04 + 150000.0, delta=1.0)
+        self.assertAlmostEqual(-self._total(segunda, 'CO_RETEFUENTE'), self._oraculo(segunda, 15000000.0, 15000000.0, **aportes), delta=1.0)
 
     def test_procedimiento_2_retiene_en_cada_recibo_sobre_sus_propios_pagos(self):
         contrato = self._contrato(l10n_co_ne_retention_procedure='2')
@@ -202,8 +210,13 @@ class TestRetefuenteMes(TransactionCase):
         esperado = self._oraculo(primera, 6000000.0, 6000000.0)
         self.assertGreater(esperado, 0.0)
         self.assertAlmostEqual(-self._total(primera, 'CO_RETEFUENTE'), esperado, delta=1.0)
-        segunda = self._segunda(contrato)         # no exige confirmar la primera: no lee otros recibos
-        self.assertAlmostEqual(-self._total(segunda, 'CO_RETEFUENTE'), esperado, delta=1.0)
+        # CC-02 y CC-03: la que cierra el mes completa aportes mensuales, así que exige confirmada la primera en cualquier procedimiento; su retención resta el fondo de solidaridad del mes (120.000)
+        segunda = self._segunda(contrato, calculado=False)
+        with self.assertRaisesRegex(UserError, primera.number):
+            segunda.compute_sheet()
+        self._hecho(primera)
+        segunda.compute_sheet()
+        self.assertAlmostEqual(-self._total(segunda, 'CO_RETEFUENTE'), self._oraculo(segunda, 6000000.0, 6000000.0, aporte_salud=240000.0, aporte_pension=360000.0), delta=1.0)
 
     # ── la depuración resta los aportes efectivamente descontados ────
     def test_vacaciones_disfrutadas_en_el_mes_restan_sus_aportes(self):
@@ -220,9 +233,9 @@ class TestRetefuenteMes(TransactionCase):
         self.assertGreater(self._total(primera, 'CO_INC_COMUN'), 0.0, 'Premisa: la quincena paga incapacidad')
         segunda = self._segunda(contrato)
         self._comprobar_mes_con_aportes_reales(primera, segunda)
-        # A mano (UVT 52.374): básico 4.000.000 + incapacidad 1.333.400 (5 días x 400.000 x 66,67 %) + segunda quincena 6.000.000 = 11.333.400; salud y pensión 453.336 + 453.336; 25 % de 10.426.728 = 2.606.682;
-        # base 7.820.046 = 149,3116 UVT; (149,3116 - 95) x 19 % = 10,3192 UVT = 540.458. Con aportes sobre los 10.000.000 salariales: base 7.900.050 = 150,8392 UVT = 10 + 0,8392 x 28 % = 536.046 (salto en 150).
-        self.assertAlmostEqual(-self._total(segunda, 'CO_RETEFUENTE'), 540458.0, delta=1.0)
+        # A mano (UVT 52.374): básico 4.000.000 + incapacidad 1.333.400 (5 días x 400.000 x 66,67 %) + segunda quincena 6.000.000 = 11.333.400; salud y pensión 453.336 + 453.336 y fondo de solidaridad del mes 113.334
+        # (CC-02); 25 % de 10.313.394 = 2.578.349; base 7.735.045 = 147,6887 UVT; (147,6887 - 95) x 19 % = 10,0108 UVT = 524.308. Con aportes sobre los 10.000.000 salariales: base 7.900.050 = 150,8392 UVT = 10 + 0,8392 x 28 % = 536.046 (salto en 150).
+        self.assertAlmostEqual(-self._total(segunda, 'CO_RETEFUENTE'), 524308.0, delta=1.0)
 
     def test_el_exceso_del_40_por_ciento_resta_sus_aportes(self):
         recibo = self._recibo(self._contrato(periodicidad='monthly'), date(2026, 9, 1), date(2026, 9, 30), novedades=[('CO_BONIF_NOSAL', 20000000.0)])
@@ -230,27 +243,34 @@ class TestRetefuenteMes(TransactionCase):
         self.assertGreater(reales['aporte_salud'], 480000.0 + 1.0, 'Premisa: el exceso del 40 % sumó a los aportes')
         self.assertAlmostEqual(-self._total(recibo, 'CO_RETEFUENTE'), self._oraculo(recibo, 32000000.0, 12000000.0, **reales), delta=1.0)
 
+    def _de_un_mes(self, mes, periodicidad='semi-monthly', **extra):
+        """Q-101: el cálculo mira los 12 meses ANTERIORES; un vínculo de un solo mes (``mes`` de 2026) con su porcentaje del semestre ya cargado para poder calcular sus recibos."""
+        fin = date(2026, mes + 1, 1) - timedelta(days=1)
+        contrato = self._contrato(periodicidad=periodicidad, l10n_co_ne_retention_procedure='2', date_start=date(2026, mes, 1), date_end=fin, **extra)
+        contrato.generate_work_entries(date(2026, mes, 1), fin)
+        self.env['l10n.co.retefuente.procedure2'].create({
+            'contract_id': contrato.id, 'semester_start': date(2026, 1 if mes <= 6 else 7, 1), 'fixed_percentage': 0.0, 'months_considered': 1})
+        return contrato
+
     def test_el_porcentaje_fijo_promedia_meses_con_los_aportes_descontados(self):
-        contrato = self._contrato(l10n_co_ne_retention_procedure='2')
-        semestre = self.env['l10n.co.retefuente.procedure2'].create({
-            'contract_id': contrato.id, 'semester_start': date(2026, 7, 1), 'fixed_percentage': 0.0, 'months_considered': 12})
-        recibos = [self._hecho(self._primera(contrato, novedades=[('CO_BONIF_NOSAL', 20000000.0)])), self._hecho(self._segunda(contrato))]
+        contrato = self._de_un_mes(5)
+        recibos = [self._hecho(self._recibo(contrato, date(2026, 5, 1), date(2026, 5, 15), novedades=[('CO_BONIF_NOSAL', 20000000.0)])),
+                   self._hecho(self._recibo(contrato, date(2026, 5, 16), date(2026, 5, 31)))]
         base, ibc = (sum(self._total(r, c) for r in recibos) for c in ('CO_RETEFUENTE_BASE_GROSS', 'CO_RETEFUENTE_BASE_IBC'))
         with freeze_time('2026-06-15'):
             contrato.action_calculate_retention_procedure2()
         calculo = self.config.compute_retefuente(
             contrato.employee_id, base, ibc, ibc, self.company, contract=contrato, force_procedure='1', **self._aportes(*recibos))
+        semestre = self.env['l10n.co.retefuente.procedure2'].search([('contract_id', '=', contrato.id), ('semester_start', '=', date(2026, 7, 1))])
         self.assertEqual(semestre.months_considered, 1)
         self.assertAlmostEqual(semestre.average_gross, base, delta=1.0)
         self.assertAlmostEqual(semestre.fixed_percentage, calculo['retencion_uvt'] / calculo['base_uvt'] * 100, places=2)
 
     def test_el_porcentaje_fijo_usa_la_tabla_vigente_el_dia_del_calculo(self):
-        """.334: en diciembre se calcula el semestre siguiente (UVT de ese año) con la tabla vigente ese día, no con la que ya esté cargada para el 1 de enero. Tablas planas: el porcentaje es el de la tabla."""
-        contrato = self._contrato(l10n_co_ne_retention_procedure='2')
-        self.env['l10n.co.retefuente.uvt'].create({'year': '2027', 'company_id': self.company.id, 'procedure': '1'})
-        self.env['l10n.co.retefuente.procedure2'].create({          # el recibo de septiembre necesita el porcentaje de su semestre
-            'contract_id': contrato.id, 'semester_start': date(2026, 7, 1), 'fixed_percentage': 0.0, 'months_considered': 12})
+        """.334: en diciembre se calcula el semestre siguiente con la tabla vigente ese día, no con la que ya esté cargada para el 1 de enero. Tablas planas: el porcentaje es el de la tabla."""
+        contrato = self._de_un_mes(9)
         self._hecho(self._primera(contrato, novedades=[('CO_BONIF_NOSAL', 20000000.0)]))
+        self._hecho(self._segunda(contrato))
         tabla = self.env.ref('l10n_co_nomina_electronica.rule_parameter_tabla_retencion_art383')
         for desde, tarifa in ((date(2026, 12, 1), '0.20'), (date(2027, 1, 1), '0.30')):
             self.env['hr.rule.parameter.value'].create({'rule_parameter_id': tabla.id, 'date_from': desde, 'parameter_value': '[(0, None, %s, 0)]' % tarifa})
@@ -258,6 +278,45 @@ class TestRetefuenteMes(TransactionCase):
             contrato.action_calculate_retention_procedure2()
         semestre = self.env['l10n.co.retefuente.procedure2'].search([('contract_id', '=', contrato.id), ('semester_start', '=', date(2027, 1, 1))])
         self.assertAlmostEqual(semestre.fixed_percentage, 20.0, places=2)
+
+    def test_el_porcentaje_fijo_se_divide_por_la_uvt_del_anio_del_calculo(self):
+        """Q-23 (Decreto 1625/2016, art. 1.2.4.1.4, parágrafo): en diciembre de 2026 se usa la UVT de 2026 aunque la de 2027 ya esté cargada y aunque no exista la configuración de 2027; en junio, igual que antes."""
+        contrato = self._de_un_mes(5, periodicidad='monthly')
+        Semestres = self.env['l10n.co.retefuente.procedure2']
+        self._hecho(self._recibo(contrato, date(2026, 5, 1), date(2026, 5, 31)))
+        uvt = self.env.ref('l10n_co_nomina_electronica.rule_parameter_uvt')
+        self.env['hr.rule.parameter.value'].create({'rule_parameter_id': uvt.id, 'date_from': date(2027, 1, 1), 'parameter_value': '100000'})
+        self.env['l10n.co.retefuente.uvt'].search([('year', '=', '2027')]).unlink()
+        # A mano con la UVT 2026 (52.374): de 12.000.000, menos salud (480.000), pensión (480.000) y fondo de solidaridad (120.000, Q-125) y el 25 %, queda una base de 8.190.000 = 156,3753 UVT;
+        # (156,3753 - 150) x 28 % + 10 = 11,7851 UVT, el 7,5364 %. Con una UVT de 100.000 la base serían 81,9 UVT: 0 %.
+        for hoy, inicio in (('2026-06-15', date(2026, 7, 1)), ('2026-12-10', date(2027, 1, 1))):
+            with self.subTest(hoy=hoy):
+                with freeze_time(hoy):
+                    contrato.action_calculate_retention_procedure2()
+                semestre = Semestres.search([('contract_id', '=', contrato.id), ('semester_start', '=', inicio)])
+                self.assertAlmostEqual(semestre.fixed_percentage, 7.5364, places=2)
+
+    def test_sin_nominas_de_la_ventana_no_se_calcula_y_se_puede_registrar_a_mano(self):
+        """Q-101: ventana de 12 meses anteriores; si faltan nóminas, error que nombra los meses y ofrece registrar el porcentaje a mano."""
+        contrato = self._contrato(periodicidad='monthly', l10n_co_ne_retention_procedure='2')          # ingreso en 2024: el vínculo cubre los 12 meses
+        with freeze_time('2026-12-10'), self.assertRaisesRegex(UserError, 'a mano'):
+            contrato.action_calculate_retention_procedure2()
+        Semestres = self.env['l10n.co.retefuente.procedure2']
+        self.assertEqual(Semestres.create({'contract_id': contrato.id, 'semester_start': date(2027, 1, 1), 'fixed_percentage': 3.5}).fixed_percentage, 3.5)
+        with self.assertRaisesRegex(ValidationError, '1 de enero o el 1 de julio'):
+            Semestres.create({'contract_id': contrato.id, 'semester_start': date(2027, 3, 1), 'fixed_percentage': 3.5})
+
+    def test_el_recibo_que_cruza_de_anio_o_de_semestre_retiene_con_el_hasta(self):
+        """Q-24: configuración y porcentaje del semestre del «Hasta», el mes en que se retiene."""
+        contrato = self._contrato(periodicidad='weekly', l10n_co_ne_retention_procedure='2')
+        cruza_anio = self.env['hr.payslip'].new({'employee_id': contrato.employee_id.id, 'contract_id': contrato.id, 'company_id': self.company.id,
+                                                 'struct_id': self.general.id, 'date_from': date(2025, 12, 29), 'date_to': date(2026, 1, 4)})
+        self.assertEqual(cruza_anio._ne_retefuente_config().year, '2026')
+        Semestres = self.env['l10n.co.retefuente.procedure2']
+        Semestres.create({'contract_id': contrato.id, 'semester_start': date(2026, 7, 1), 'fixed_percentage': 10.0})
+        contrato.generate_work_entries(date(2026, 6, 29), date(2026, 7, 5))
+        recibo = self._recibo(contrato, date(2026, 6, 29), date(2026, 7, 5))          # sin porcentaje del primer semestre: usa el del «Hasta»
+        self.assertAlmostEqual(-self._total(recibo, 'CO_RETEFUENTE'), self._oraculo(recibo, self._total(recibo, 'CO_RETEFUENTE_BASE_GROSS'), self._total(recibo, 'CO_RETEFUENTE_BASE_IBC'), **self._aportes(recibo)), delta=1.0)
 
     def test_la_prima_en_procedimiento_2_usa_el_porcentaje_del_contrato(self):
         contrato = self._contrato(salario=20000000.0, l10n_co_ne_retention_procedure='2')
@@ -278,7 +337,7 @@ class TestRetefuenteMes(TransactionCase):
         original.refund_sheet()
         reembolso = self.env['hr.payslip'].search([('contract_id', '=', contrato.id), ('credit_note', '=', True)])
         self.assertEqual((len(reembolso), reembolso.state), (1, 'verify'))
-        self.assertAlmostEqual(self._total(reembolso, 'CO_RETEFUENTE'), RETENCION_12M, delta=1.0)
+        self.assertAlmostEqual(self._total(reembolso, 'CO_RETEFUENTE'), RETENCION_12M_MENSUAL, delta=1.0)
         nuevo = self._recibo(contrato, date(2026, 9, 1), date(2026, 9, 30), calculado=False)
         with self.assertRaisesRegex(UserError, re.escape(reembolso.number or reembolso.name)):
             nuevo.compute_sheet()
@@ -287,7 +346,7 @@ class TestRetefuenteMes(TransactionCase):
             with self.subTest(cifra=indice):
                 self.assertAlmostEqual(sum(cifras), 0.0, delta=0.01)
         nuevo.compute_sheet()
-        self.assertAlmostEqual(-self._total(nuevo, 'CO_RETEFUENTE'), RETENCION_12M, delta=1.0)
+        self.assertAlmostEqual(-self._total(nuevo, 'CO_RETEFUENTE'), RETENCION_12M_MENSUAL, delta=1.0)
 
     # ── un devengado calculado después de la retención ───────────────
     def test_un_concepto_calculado_despues_de_la_retencion_detiene_el_calculo(self):
@@ -314,7 +373,8 @@ class TestRetefuenteMes(TransactionCase):
             segunda.compute_sheet()
         self._hecho(bono)
         segunda.compute_sheet()
-        self.assertAlmostEqual(-self._total(segunda, 'CO_RETEFUENTE'), self._oraculo(segunda, 14000000.0, 14000000.0), delta=1.0)
+        # CC-02: el cierre completa el fondo de solidaridad del mes de las dos quincenas (120.000), que se resta con la pensión
+        self.assertAlmostEqual(-self._total(segunda, 'CO_RETEFUENTE'), self._oraculo(segunda, 14000000.0, 14000000.0, aporte_salud=560000.0, aporte_pension=680000.0), delta=1.0)
 
     def test_bonificacion_despues_del_cierre_retiene_el_saldo_en_5_y_20(self):
         contrato = self._contrato()
@@ -324,7 +384,9 @@ class TestRetefuenteMes(TransactionCase):
         self.assertGreater(retenido, 0.0)
         base, ibc = (self._total(primera, c) + self._total(cierre, c) for c in ('CO_RETEFUENTE_BASE_GROSS', 'CO_RETEFUENTE_BASE_IBC'))
         bono = self._bono(contrato, dia=28)
-        self.assertAlmostEqual(-self._total(bono, 'CO_BON_RETE'), self._oraculo(bono, base + 2000000.0, ibc + 2000000.0, fecha_mes=date(2026, 9, 28)) - retenido, delta=1.0)
+        aportes = {'aporte_salud': (ibc + 2000000.0) * 0.04, 'aporte_pension': (ibc + 2000000.0) * 0.04 - self._total(cierre, 'CO_FSP')}          # CC-02: con el fondo de solidaridad que completó el cierre
+        self.assertLess(self._total(cierre, 'CO_FSP'), 0.0)
+        self.assertAlmostEqual(-self._total(bono, 'CO_BON_RETE'), self._oraculo(bono, base + 2000000.0, ibc + 2000000.0, fecha_mes=date(2026, 9, 28), **aportes) - retenido, delta=1.0)
 
     def test_no_se_confirman_juntos_dos_recibos_del_mes_si_uno_retiene_por_el_mes(self):
         contrato = self._contrato()
@@ -333,6 +395,124 @@ class TestRetefuenteMes(TransactionCase):
         bono = self._bono(contrato)
         with self.assertRaisesRegex(UserError, 'uno por uno'):
             self._confirmar(cierre | bono)
+
+    # ── CC-15: la nómina calculada después de confirmar el cierre ────
+    def _tardia(self, **extra):
+        """El cierre (2.ª quincena) se calcula y confirma primero; después se crea la 1.ª."""
+        contrato = self._contrato(**extra)
+        cierre = self._hecho(self._segunda(contrato))
+        return contrato, cierre, self._primera(contrato)
+
+    def test_la_quincena_calculada_despues_del_cierre_retiene_lo_que_falta_del_mes(self):
+        _contrato, cierre, tardia = self._tardia()
+        # A mano: el cierre solo vio sus 6.000.000 (base 4.140.000 = 79,05 UVT, bajo 95): 0. El mes son 12.000.000: salud 480.000, pensión 480.000 y fondo de solidaridad 120.000 (CC-02: lo completa la tardía),
+        # 25 % de 10.920.000 = 2.730.000; base 8.190.000 = 156,3753 UVT; (156,3753 - 150) x 28 % + 10 = 11,7851 UVT x 52.374 = 617.232.
+        self.assertEqual(self._total(cierre, 'CO_RETEFUENTE'), 0.0)
+        self.assertAlmostEqual(-self._total(tardia, 'CO_RETEFUENTE'), RETENCION_12M, delta=1.0)
+        self.assertEqual(tardia.l10n_co_ne_rete_sumados_ids, cierre)
+        self.assertAlmostEqual(self._total(tardia, 'CO_RETEFUENTE_BASE_GROSS'), 6000000.0, delta=1.0, msg='La base guardada es la del propio recibo')
+
+    def test_calculada_antes_de_confirmar_el_cierre_pide_calcular_de_nuevo(self):
+        contrato = self._contrato()
+        cierre = self._segunda(contrato)
+        primera = self._primera(contrato)
+        self.assertFalse(primera.line_ids.filtered(lambda l: l.code == 'CO_RETEFUENTE'), 'Sin cierre confirmado no retiene')
+        self.assertFalse(primera.l10n_co_ne_rete_sumados_ids)
+        self.assertEqual(primera.l10n_co_ne_huella_calculo, primera._ne_huella_calculo())
+        self._hecho(cierre)
+        self.assertNotEqual(primera.l10n_co_ne_huella_calculo, primera._ne_huella_calculo())
+        primera.compute_sheet()
+        self.assertAlmostEqual(-self._total(primera, 'CO_RETEFUENTE'), RETENCION_12M, delta=1.0)
+
+    def test_dos_semanas_tardias_se_confirman_en_orden_y_el_mes_queda_completo(self):
+        contrato = self._contrato(salario=30000000.0, periodicidad='weekly')
+        cierre = self._hecho(self._recibo(contrato, date(2026, 9, 22), date(2026, 9, 28)))
+        una = self._recibo(contrato, date(2026, 9, 8), date(2026, 9, 14))
+        dos = self._recibo(contrato, date(2026, 9, 15), date(2026, 9, 21), calculado=False)
+        with self.assertRaisesRegex(UserError, re.escape(una.number)):
+            dos.compute_sheet()
+        self._hecho(una)
+        dos.compute_sheet()
+        recibos = cierre | una | dos
+        base, ibc = (sum(self._total(r, c) for r in recibos) for c in ('CO_RETEFUENTE_BASE_GROSS', 'CO_RETEFUENTE_BASE_IBC'))
+        esperado = self._oraculo(dos, base, ibc, fecha_mes=dos.date_to, **self._aportes(*recibos))
+        self.assertGreater(esperado, 0.0)
+        self.assertAlmostEqual(-sum(self._total(r, 'CO_RETEFUENTE') for r in recibos), esperado, delta=2.0)
+        self.assertEqual(dos.l10n_co_ne_rete_sumados_ids, cierre | una)
+
+    def test_se_deshace_en_orden_la_tardia_su_corregida_y_el_cierre(self):
+        contrato, cierre, tardia = self._tardia()
+        self._hecho(tardia)
+        self._no_se_anula(cierre, tardia)
+        tardia.write({'state': 'paid'})
+        self._no_se_anula(cierre, tardia)
+        tardia.refund_sheet()
+        self._no_se_anula(cierre, tardia)          # el reembolso sin confirmar todavía no la anula
+        self._hecho(self._reembolso_de(tardia))
+        corregida = self._primera(contrato)
+        self.assertAlmostEqual(-self._total(corregida, 'CO_RETEFUENTE'), RETENCION_12M, delta=1.0, msg='lo devuelto por el reembolso se cobra otra vez')
+        self._hecho(corregida)
+        with self.assertRaisesRegex(UserError, 'lo tuvo en cuenta'):          # con la corregida confirmada el cierre vuelve a estar sumado
+            cierre.action_payslip_cancel()
+        corregida.action_payslip_cancel()
+        cierre.action_payslip_cancel()
+        self.assertEqual((corregida | cierre).mapped('state'), ['cancel', 'cancel'])
+
+    def test_tardia_con_el_cierre_incompleto_cobra_lo_que_falto_y_pide_autorizacion(self):
+        contrato = self._contrato()
+        self._hecho(self._bono(contrato, dia=10, monto=40000000.0))
+        cierre = self._segunda(contrato)
+        self.assertGreater(cierre.l10n_co_ne_rete_faltante, 0.0, 'Premisa: la retención del mes no cabe en el cierre')
+        with self.assertRaisesRegex(UserError, 'no pasa al mes siguiente'):
+            self._confirmar(cierre)
+        cierre.l10n_co_ne_rete_autorizada = True
+        self._hecho(cierre)
+        tardia = self._primera(contrato)
+        self.assertGreater(tardia.l10n_co_ne_rete_a_descontar, cierre.l10n_co_ne_rete_faltante, 'Lo que faltó más lo de su propio pago')
+        self.assertGreater(tardia.l10n_co_ne_rete_faltante, 0.0)
+        with self.assertRaisesRegex(UserError, 'retención incompleta'):
+            self._confirmar(tardia)
+        tardia.l10n_co_ne_rete_autorizada = True
+        self.assertTrue(self._confirmar(tardia).called)
+
+    def test_reingreso_en_el_mes_la_quincena_anterior_a_su_cierre_no_retiene(self):
+        retirado = self._contrato(date_end=date(2026, 9, 5))
+        cierre = self._hecho(self._recibo(retirado, date(2026, 9, 1), date(2026, 9, 5)))
+        nuevo = self.env['hr.contract'].create({
+            'l10n_co_ne_contract_type': '2', 'l10n_co_pila_tipo_cotizante': '01', 'l10n_co_pila_subtipo_cotizante': '00', 'name': 'Reingreso Retención', 'employee_id': retirado.employee_id.id,
+            'company_id': self.company.id, 'structure_type_id': retirado.structure_type_id.id, 'wage': 12000000.0, 'date_start': date(2026, 9, 6), 'state': 'open'})
+        nuevo.generate_work_entries(date(2026, 9, 1), date(2026, 9, 30))
+        quincena = self._recibo(nuevo, date(2026, 9, 6), date(2026, 9, 15))
+        self.assertLess(cierre.date_to, quincena.date_to, 'Premisa: el cierre confirmado es anterior')
+        self.assertFalse(quincena.line_ids.filtered(lambda l: l.code == 'CO_RETEFUENTE'))
+        self.assertFalse(quincena.l10n_co_ne_rete_sumados_ids)
+
+    def test_la_liquidacion_posterior_suma_la_tardia_y_la_protege(self):
+        contrato, cierre, tardia = self._tardia(date_end=date(2026, 9, 30))
+        self._hecho(tardia)
+        liquidacion = self._recibo(contrato, contrato.date_start, date(2026, 9, 30), estructura=self.liquidacion)
+        recibos = cierre | tardia
+        propia = sum(self._total(liquidacion, c) for c in liquidacion._ne_rete_codigos_base(self.liquidacion.rule_ids))
+        salarial = sum(liquidacion.line_ids.filtered(lambda l: l.category_id.code in ('DEV_SAL', 'HEX')).mapped('total'))
+        reales = self._aportes(*recibos)
+        reales['aporte_salud'] -= self._total(liquidacion, 'CO_LIQ_SALUD')
+        reales['aporte_pension'] -= self._total(liquidacion, 'CO_LIQ_PENSION')
+        del_mes = self._oraculo(liquidacion, propia + sum(self._total(r, 'CO_RETEFUENTE_BASE_GROSS') for r in recibos),
+                                salarial + sum(self._total(r, 'CO_RETEFUENTE_BASE_IBC') for r in recibos), fecha_mes=date(2026, 9, 30), **reales)
+        self.assertGreater(del_mes, RETENCION_12M)
+        self.assertAlmostEqual(liquidacion.l10n_co_ne_rete_a_descontar, del_mes - RETENCION_12M, delta=2.0, msg='lo que ya retuvo la tardía se resta')
+        self.assertTrue(recibos <= liquidacion.l10n_co_ne_rete_sumados_ids)
+        self._hecho(liquidacion)
+        self._no_se_anula(tardia, liquidacion)
+
+    def test_en_procedimiento_2_la_quincena_tardia_no_cambia(self):
+        contrato = self._contrato(l10n_co_ne_retention_procedure='2')
+        self.env['l10n.co.retefuente.procedure2'].create({'contract_id': contrato.id, 'semester_start': date(2026, 7, 1), 'fixed_percentage': 10.0, 'months_considered': 12})
+        self._hecho(self._segunda(contrato))
+        primera = self._primera(contrato)
+        # el porcentaje es el de sus propios pagos; CC-02: la tardía completa el fondo de solidaridad del mes (120.000) y por eso guarda la quincena que sumó
+        self.assertAlmostEqual(-self._total(primera, 'CO_RETEFUENTE'), self._oraculo(primera, 6000000.0, 6000000.0, aporte_salud=240000.0, aporte_pension=360000.0), delta=1.0)
+        self.assertEqual(primera.l10n_co_ne_rete_sumados_ids.date_from, date(2026, 9, 16))
 
     # ── un cierre confirmado no deja anular lo que sumó ──────────────
     def _mes_cerrado(self):
@@ -385,6 +565,16 @@ class TestRetefuenteMes(TransactionCase):
         despues.action_payslip_cancel()
         self.assertEqual(despues.state, 'cancel')
 
+    def test_la_bonificacion_posterior_al_cierre_guarda_lo_que_sumo_y_lo_protege(self):
+        """CC-15: su retención se calcula sobre el cierre; sin esto el cierre se anulaba y quedaba la retención calculada sobre él."""
+        primera, segunda = self._mes_cerrado()
+        bono = self._hecho(self._bono(primera.contract_id, dia=25))
+        self.assertEqual(bono.l10n_co_ne_rete_sumados_ids, primera | segunda)
+        self._no_se_anula(segunda, bono)
+        bono.action_payslip_cancel()
+        segunda.action_payslip_cancel()
+        self.assertEqual(segunda.state, 'cancel')
+
     def test_el_propio_cierre_se_cancela_y_despues_lo_que_sumo(self):
         primera, segunda = self._mes_cerrado()
         segunda.action_payslip_cancel()
@@ -421,15 +611,15 @@ class TestRetefuenteMes(TransactionCase):
         segunda.refund_sheet()
         self.assertTrue(self._confirmar(reembolso | self._reembolso_de(segunda)).called)
 
-    def test_en_procedimiento_2_no_se_bloquea(self):
+    def test_en_procedimiento_2_el_cierre_protege_lo_que_completo(self):
         contrato = self._contrato(l10n_co_ne_retention_procedure='2')
         self.env['l10n.co.retefuente.procedure2'].create({
             'contract_id': contrato.id, 'semester_start': date(2026, 7, 1), 'fixed_percentage': 10.0, 'months_considered': 12})
         primera = self._hecho(self._primera(contrato))
         segunda = self._hecho(self._segunda(contrato))
-        self.assertFalse(segunda.l10n_co_ne_rete_sumados_ids)
-        primera.action_payslip_cancel()
-        self.assertEqual(primera.state, 'cancel')
+        self.assertEqual(segunda.l10n_co_ne_rete_sumados_ids, primera)          # CC-02/CC-03: completó aportes del mes con ella
+        with self.assertRaisesRegex(UserError, 'lo tuvo en cuenta'):
+            primera.action_payslip_cancel()
 
     def test_en_una_compania_no_colombiana_no_se_bloquea(self):
         primera, _segunda = self._mes_cerrado()
@@ -463,9 +653,10 @@ class TestRetefuenteMes(TransactionCase):
 
     def test_regla_incluida_y_regla_excluida(self):
         recibo = self._recibo(self._contrato(periodicidad='monthly'), date(2026, 9, 1), date(2026, 9, 30),
-                              novedades=[('CO_BONIF_NOSAL', 1000000.0), ('CO_AUX_ALIM', 500000.0)])
-        self.assertAlmostEqual(self._total(recibo, 'CO_RETEFUENTE_BASE_GROSS'), 13000000.0, delta=1.0)
-        self.assertAlmostEqual(-self._total(recibo, 'CO_RETEFUENTE'), self._oraculo(recibo, 13000000.0, 12000000.0), delta=1.0)
+                              novedades=[('CO_BONIF_NOSAL', 1000000.0), ('CO_AUX_ALIM', 500000.0), ('CO_DOTACION', 200000.0)])
+        self.assertGreater(self._total(recibo, 'CO_DOTACION'), 0.0, 'Premisa: la regla excluida está en el recibo')
+        self.assertAlmostEqual(self._total(recibo, 'CO_RETEFUENTE_BASE_GROSS'), 13500000.0, delta=1.0)          # Q-125: el auxilio de alimentación entra; la dotación no
+        self.assertAlmostEqual(-self._total(recibo, 'CO_RETEFUENTE'), self._oraculo(recibo, 13500000.0, 12000000.0, **self._aportes(recibo)), delta=1.0)
 
     def test_un_concepto_no_salarial_de_la_empresa_entra_y_un_valor_nuevo_lo_excluye(self):
         self.env['hr.salary.rule'].create({
@@ -484,11 +675,11 @@ class TestRetefuenteMes(TransactionCase):
         recibo = self._recibo(contrato, date(2026, 9, 1), date(2026, 9, 30))
         self.assertAlmostEqual(self._total(recibo, 'CO_RETEFUENTE_BASE_GROSS'), 1750905.0, delta=1.0)
 
-    def test_en_la_liquidacion_salen_la_prima_y_se_mantienen_cesantias_intereses_apoyo_e_indemnizacion(self):
+    def test_en_la_liquidacion_la_base_del_mes_no_lleva_prima_cesantias_intereses_ni_indemnizacion(self):
         recibo = self._recibo(self._contrato(), date(2024, 1, 1), date(2026, 9, 15), estructura=self.liquidacion, calculado=False)
         codigos = recibo._ne_rete_codigos_base(self.liquidacion.rule_ids)
-        self.assertTrue({'CO_LIQ_SALARIOS', 'CO_LIQ_CESANTIAS', 'CO_LIQ_INT_CES', 'CO_APOYO_SOST', 'CO_LIQ_INDEMNIZACION', 'CO_LIQ_VACACIONES'} <= codigos)
-        self.assertNotIn('CO_LIQ_PRIMA', codigos)
+        self.assertTrue({'CO_LIQ_SALARIOS', 'CO_APOYO_SOST', 'CO_LIQ_VACACIONES'} <= codigos)
+        self.assertFalse({'CO_LIQ_PRIMA', 'CO_LIQ_CESANTIAS', 'CO_LIQ_INT_CES', 'CO_LIQ_INDEMNIZACION'} & codigos)
 
     def test_liquidacion_retiene_el_mes_con_los_recibos_anteriores_y_sin_la_prima(self):
         contrato = self._contrato(salario=20000000.0, date_end=date(2026, 9, 30))
@@ -498,7 +689,7 @@ class TestRetefuenteMes(TransactionCase):
         salarial = sum(liquidacion.line_ids.filtered(lambda l: l.category_id.code in ('DEV_SAL', 'HEX')).mapped('total'))
         reales = self._aportes(primera)
         reales['aporte_salud'] -= self._total(liquidacion, 'CO_LIQ_SALUD')
-        reales['aporte_pension'] -= self._total(liquidacion, 'CO_LIQ_PENSION')
+        reales['aporte_pension'] -= self._total(liquidacion, 'CO_LIQ_PENSION') + self._total(liquidacion, 'CO_FSP')          # .383: la liquidación ya descuenta FSP, y se resta (E.T. art. 55)
         esperado = self._oraculo(liquidacion, propia + self._total(primera, 'CO_RETEFUENTE_BASE_GROSS'),
                                  salarial + self._total(primera, 'CO_RETEFUENTE_BASE_IBC'), fecha_mes=date(2026, 9, 30), **reales)
         self.assertGreater(esperado, 0.0)

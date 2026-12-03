@@ -20,6 +20,14 @@ def activar_crons_de_envio(env):
         env.ref('l10n_co_nomina_electronica.%s' % nombre).sudo().write({'active': True})
 
 
+def numerar_como_produccion(caso):
+    """Q-114: para las pruebas que ejercitan la numeración de PRODUCCIÓN (secuencias y prefijos de la compañía) con la compañía en habilitación. La numeración de pruebas tiene las suyas en
+    ``test_numeracion_habilitacion``."""
+    parche = patch.object(type(caso.env['res.company']), '_ne_numeracion_de_pruebas', lambda s: False)
+    parche.start()
+    caso.addCleanup(parche.stop)
+
+
 class DocumentoFixture:
     """Mixin para TransactionCase: crea una compañía colombiana y documentos con recibos pagados."""
 
@@ -27,7 +35,7 @@ class DocumentoFixture:
     def _fixture_documento(cls, nombre):
         activar_crons_de_envio(cls.env)
         cls.company = cls.env['res.company'].create({
-            'name': nombre, 'country_id': cls.env.ref('base.co').id,
+            'name': nombre, 'country_id': cls.env.ref('base.co').id, 'street': 'Calle de prueba # 1-1',
             'l10n_co_pila_tipo_aportante': '1', 'l10n_co_pila_forma_presentacion': 'U',
             'l10n_co_pila_clase_riesgo': '1', 'l10n_co_ne_febrero_modo': 'real',
             'l10n_co_ne_fuente_fecha_pago': 'recibo', 'l10n_co_ne_payroll_prefix': 'NE'})

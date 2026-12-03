@@ -72,6 +72,7 @@ class L10nCoNeDocumentoMixin(models.AbstractModel):
             ('sent', 'Enviado a DIAN'),
             ('uncertain', 'Envío incierto - requiere conciliación'),
             ('accepted', 'Aceptado por DIAN'),
+            ('demo', 'Validado en demo (no enviado)'),
             ('rejected', 'Rechazado por DIAN'),
             ('eliminated', 'Eliminado por nota de ajuste'),
         ],
@@ -420,6 +421,7 @@ class L10nCoNeDocumentoMixin(models.AbstractModel):
 
         # Recopilar datos
         payslip_data = self._collect_payslip_data()
+        self._ne_completar_basico(payslip_data)
 
         # Construir XML sin firmar
         # NOTA (doc 24 §17): corte a builder v2 (dict_to_xml) restaurado e
@@ -501,7 +503,8 @@ class L10nCoNeDocumentoMixin(models.AbstractModel):
         self.ensure_one()
         self._ne_exigir_administrador_de_nomina()
         self._ne_bloquear_si_va_en_documento()
-        if self.l10n_co_ne_state not in ('generated', 'rejected'):
+        self._ne_exigir_no_reembolsado()
+        if self.l10n_co_ne_state not in ('generated', 'rejected', 'demo'):
             raise UserError(_(
                 'Solo puede enviar a la DIAN documentos en estado '
                 '"XML Generado" o "Rechazado". Estado actual: %s',
@@ -527,10 +530,9 @@ class L10nCoNeDocumentoMixin(models.AbstractModel):
             # action_generate_ne_xml() -- este modo únicamente evita la
             # transmisión real SendNominaSync al webservice de la DIAN.
             # No aplica a action_send_test_set() (habilitación real).
-            self.l10n_co_ne_state = 'accepted'
+            self.l10n_co_ne_state = 'demo'          # Q-44: nunca «Aceptado» sin la DIAN ni elimina el original
             if self.l10n_co_ne_consecutive:
                 self.number = self.l10n_co_ne_consecutive
-            self._ne_marcar_original_eliminado()
             self.message_post(
                 body=_(
                     'Nómina electrónica %s validada localmente en Modo '
@@ -548,9 +550,10 @@ class L10nCoNeDocumentoMixin(models.AbstractModel):
         )
 
         # Cargar certificado para firmar el sobre SOAP
-        private_key, cert_pem, cert_der, _cert_obj, _cert_chain = (
+        private_key, cert_pem, cert_der, _cert_obj, cert_chain = (
             xml_signer.load_from_certificate(company._get_ne_certificate())
         )
+        company._ne_exigir_cadena_completa(cert_chain)          # Q-147
 
         # Determinar endpoint según ambiente -- único punto, ver ResCompany._ne_dian_endpoint()
         endpoint = company._ne_dian_endpoint()
@@ -754,7 +757,7 @@ class L10nCoNeDocumentoMixin(models.AbstractModel):
         """Envía múltiples XMLs firmados a la DIAN."""
         self._ne_exigir_administrador_de_nomina()
         records = self.filtered(
-            lambda p: p.l10n_co_ne_state in ('generated', 'rejected')
+            lambda p: p.l10n_co_ne_state in ('generated', 'rejected', 'demo')
         )
         if not records:
             raise UserError(_('No hay nóminas con XML generado pendientes de envío.'))
@@ -786,8 +789,9 @@ class L10nCoNeDocumentoMixin(models.AbstractModel):
         self._ne_exigir_administrador_de_nomina()      # H-F2-03: llega al certificado: solo el administrador de nomina
         self._ne_bloquear_si_va_en_documento()
         records = self.filtered(
-            lambda p: p.l10n_co_ne_state in ('generated', 'uncertain')
+            lambda p: p.l10n_co_ne_state in ('generated', 'uncertain', 'demo')
         )
+        records._ne_exigir_no_reembolsado()
         if not records:
             raise UserError(_(
                 'No hay nóminas con XML generado, ni en envío incierto, '
@@ -865,9 +869,10 @@ class L10nCoNeDocumentoMixin(models.AbstractModel):
             raise UserError(_('No se encontraron XMLs firmados en las nóminas seleccionadas.'))
 
         # Load certificate
-        private_key, cert_pem, cert_der, _cert_obj, _cert_chain = (
+        private_key, cert_pem, cert_der, _cert_obj, cert_chain = (
             xml_signer.load_from_certificate(company._get_ne_certificate())
         )
+        company._ne_exigir_cadena_completa(cert_chain)          # Q-147
 
         # Send test set -- SIEMPRE habilitación (el set de pruebas es un concepto propio de
         # ese ambiente), sin importar l10n_co_ne_environment de la compañía.
@@ -1226,8 +1231,9 @@ class L10nCoNeDocumentoMixin(models.AbstractModel):
 
         try:
             with self.env.cr.savepoint():
-                self.l10n_co_ne_consecutive = '%s1' % self._ne_expected_prefix()
+                self.l10n_co_ne_consecutive = '%s0' % self._ne_expected_prefix()      # Q-114: sin relleno, «…1» ya puede ser de otro recibo; las secuencias nunca dan 0
                 payslip_data = self._collect_payslip_data()
+                self._ne_completar_basico(payslip_data)
                 if self.l10n_co_ne_is_adjustment:
                     nomina_xml_builder.build_nota_ajuste_v2(payslip_data)
                 else:
@@ -1312,6 +1318,7 @@ class L10nCoNeDocumentoMixin(models.AbstractModel):
     def _validate_ne_prerequisites(self):
         """Valida que la nómina cumpla los prerequisitos para generar XML."""
         self.ensure_one()
+        self._ne_exigir_no_reembolsado()
 
         if self.state != 'done':
             raise UserError(_(
@@ -1348,10 +1355,7 @@ class L10nCoNeDocumentoMixin(models.AbstractModel):
         employee._l10n_co_nombre_dian()
         # Q-17 (.332): «PeriodoNomina» sale del calendario de pago; la nota de ajuste tipo Eliminar no lo lleva.
         if not (self.l10n_co_ne_is_adjustment and self.l10n_co_ne_adjustment_type == '2') and not self._ne_periodo_nomina():
-            raise UserError(_(
-                'No se puede generar el XML de %(empleado)s: ni su contrato "%(contrato)s" ni el tipo de estructura tienen «Programar pago», y de ahí sale el '
-                '«Periodo de Nómina». Elíjalo en el contrato o en Nómina > Configuración > Tipos de estructura.',
-                empleado=employee.name, contrato=contract.name))
+            raise UserError(contract._ne_texto_sin_programar_pago(employee))
 
     def _validate_company_ne_config(self, company):
         """Envoltorio: la validación vive en ``res.company._l10n_co_ne_validar_config()`` (doc 53

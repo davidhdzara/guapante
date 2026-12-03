@@ -52,6 +52,7 @@ _NE_STRUCTURE_JOURNAL_FIELDS = {
     'l10n_co_ne_journal_prima_id': 'l10n_co_nomina_electronica.hr_payroll_structure_co_prima',
     'l10n_co_ne_journal_liquidacion_id': 'l10n_co_nomina_electronica.hr_payroll_structure_co_liquidacion',
     'l10n_co_ne_journal_bonificacion_id': 'l10n_co_nomina_electronica.hr_payroll_structure_co_bonificacion',
+    'l10n_co_ne_journal_cesantias_id': 'l10n_co_nomina_electronica.hr_payroll_structure_co_cesantias',
 }
 
 
@@ -66,14 +67,15 @@ class ResConfigSettings(models.TransientModel):
     l10n_co_ne_adjust_prefix = fields.Char(related='company_id.l10n_co_ne_adjust_prefix', readonly=False)
     l10n_co_ne_sequence_id = fields.Many2one(
         related='company_id.l10n_co_ne_sequence_id', readonly=False,
-        domain="[('code', 'like', 'l10n_co_nomina.')]",
+        domain="[('code', '=', 'l10n_co_nomina.electronica')]",
     )
     l10n_co_ne_pre_sequence_id = fields.Many2one(
         related='company_id.l10n_co_ne_pre_sequence_id', readonly=False,
-        domain="[('code', 'like', 'l10n_co_nomina.')]",
+        domain="[('code', '=', 'l10n_co_nomina.temporal')]",
     )
 
     # .304 (doc 77): control manual del último consecutivo que viajó y contadores informativos
+    l10n_co_ne_aviso_numeracion = fields.Char(related='company_id.l10n_co_ne_aviso_numeracion')
     l10n_co_ne_ultimo_nomina = fields.Integer(related='company_id.l10n_co_ne_ultimo_nomina', readonly=False)
     l10n_co_ne_ultimo_ajuste = fields.Integer(related='company_id.l10n_co_ne_ultimo_ajuste', readonly=False)
     l10n_co_ne_consecutivos_usados = fields.Integer(related='company_id.l10n_co_ne_consecutivos_usados', readonly=True)
@@ -107,9 +109,13 @@ class ResConfigSettings(models.TransientModel):
     l10n_co_ne_pago_dominical_mensual = fields.Selection(related='company_id.l10n_co_ne_pago_dominical_mensual', readonly=False)
     l10n_co_ne_segmentar_mes = fields.Boolean(related='company_id.l10n_co_ne_segmentar_mes', readonly=False)
     l10n_co_ne_fuente_fecha_pago = fields.Selection(related='company_id.l10n_co_ne_fuente_fecha_pago', readonly=False)
+    l10n_co_ne_asiento_importes_fijos = fields.Boolean(related='company_id.l10n_co_ne_asiento_importes_fijos', readonly=False)
+    l10n_co_ne_diario_pago_efectivo_id = fields.Many2one(related='company_id.l10n_co_ne_diario_pago_efectivo_id', readonly=False)
     l10n_co_ne_bloquear_extemporaneo = fields.Boolean(
         related='company_id.l10n_co_ne_bloquear_extemporaneo', readonly=False)
     l10n_co_ne_redondeo_dias = fields.Selection(related='company_id.l10n_co_ne_redondeo_dias', readonly=False)
+    l10n_co_ne_exigir_meses_variable = fields.Boolean(related='company_id.l10n_co_ne_exigir_meses_variable', readonly=False)
+    l10n_co_ne_avisar_desde = fields.Date(related='company_id.l10n_co_ne_avisar_desde', readonly=False)
 
     # PILA
     l10n_co_pila_tipo_aportante = fields.Selection(related='company_id.l10n_co_pila_tipo_aportante', readonly=False)
@@ -132,6 +138,13 @@ class ResConfigSettings(models.TransientModel):
     l10n_co_ne_journal_prima_id = fields.Many2one('account.journal', string='Diario — Prima de Servicios')
     l10n_co_ne_journal_liquidacion_id = fields.Many2one('account.journal', string='Diario — Liquidación de Contrato')
     l10n_co_ne_journal_bonificacion_id = fields.Many2one('account.journal', string='Diario — Bonificaciones Extraordinarias')
+    l10n_co_ne_journal_cesantias_id = fields.Many2one('account.journal', string='Diario — Cesantías Anuales')
+
+    @api.onchange('l10n_co_ne_test_environment')
+    def _onchange_l10n_co_ne_test_environment(self):
+        # Q-44: sin ambiente de pruebas no hay proceso de certificación.
+        if not self.l10n_co_ne_test_environment:
+            self.l10n_co_ne_certification_process = False
 
     def get_values(self):
         res = super().get_values()

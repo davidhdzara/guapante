@@ -207,6 +207,7 @@ class L10nCoNominaUgpp(models.Model):
         default=lambda self: self.env.company,
         help='Empresa para la que se genera el reporte UGPP.',
     )
+    l10n_co_ne_aviso_retiro = fields.Text(string='Avisos de retiro', readonly=True, copy=False)
     state = fields.Selection(
         selection=[
             ('draft', 'Borrador'),
@@ -355,10 +356,12 @@ class L10nCoNominaUgpp(models.Model):
             self.year,
         )
 
+        avisos = [recibo._ne_aviso_sin_liquidacion(self.date_to) for _empleado, recibo in self._ugpp_empleados(payslips)]          # Q-123: en pantalla, no en las observaciones del archivo
         self.write({
             'excel_file': base64.b64encode(output.read()),
             'excel_filename': filename,
             'state': 'generated',
+            'l10n_co_ne_aviso_retiro': '\n'.join(a for a in avisos if a) or False,
         })
 
         _logger.info(
@@ -1138,12 +1141,9 @@ class L10nCoNominaUgpp(models.Model):
                     es_ingreso = True
                     fecha_ingreso = contract.date_start.strftime('%d/%m/%Y')
 
-            es_retiro = False
-            fecha_retiro = ''
-            if contract and contract.date_end:
-                if period_start <= contract.date_end <= period_end:
-                    es_retiro = True
-                    fecha_retiro = contract.date_end.strftime('%d/%m/%Y')
+            retiro = payslip._ne_retiro_del_mes(period_start, period_end)          # Q-123: el de la liquidación, no la fecha final del contrato
+            es_retiro = bool(retiro)
+            fecha_retiro = retiro.strftime('%d/%m/%Y') if retiro else ''
 
             # -- Fechas de las novedades (desde Ausencias validadas) ---------
             fecha_ini_vac, fecha_fin_vac = (

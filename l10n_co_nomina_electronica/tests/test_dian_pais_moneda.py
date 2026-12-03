@@ -157,6 +157,40 @@ class TestDianPaisMoneda(TransactionCase):
         payslip.contract_id.schedule_pay = False
         self.assertNotIn('PeriodoNomina', payslip._collect_payslip_data()['informacion_general'])
 
+    def test_fecha_de_retiro_del_xml_por_recibo_sale_de_la_liquidacion_y_no_del_contrato(self):
+        """.339 (NIE003): un término fijo con fecha final no la envía en sus recibos; el recibo de liquidación envía su «Hasta»."""
+        payslip = self._make_payslip()
+        payslip.contract_id.date_end = date(2026, 12, 31)
+        self.assertEqual(payslip._collect_payslip_data()['periodo']['FechaRetiro'], '')
+        payslip.write({'struct_id': self.env.ref('l10n_co_nomina_electronica.hr_payroll_structure_co_liquidacion').id,
+                       'date_from': date(2024, 1, 1), 'date_to': date(2026, 9, 20)})
+        self.assertEqual(payslip._collect_payslip_data()['periodo']['FechaRetiro'], '2026-09-20')
+
+    def test_sin_calle_en_la_compania_o_en_la_direccion_de_trabajo_hay_un_error_claro_antes_del_consecutivo(self):
+        """.339 (NIE038, NIE053): una dirección vacía no se escribe como atributo vacío: se detiene nombrando a quién corregir y sin gastar el número."""
+        otra = self.env['res.partner'].create({
+            'name': 'Sede sin calle', 'country_id': self.co_country.id, 'state_id': self.co_state.id, 'city_id': self.co_city.id, 'company_id': self.company.id})
+        for calle in (False, '   '):
+            with self.subTest(donde='lugar de trabajo', calle=calle):
+                otra.street = calle
+                payslip = self._make_payslip(work_address=otra)
+                payslip.state = 'done'
+                with self.assertRaises(UserError) as error:
+                    payslip.action_generate_ne_xml()
+                for texto in ('Empleado Prueba', 'Sede sin calle', 'NIE053'):
+                    self.assertIn(texto, error.exception.args[0])
+                self.assertFalse(payslip.l10n_co_ne_consecutive)
+            with self.subTest(donde='compañía', calle=calle):
+                payslip = self._make_payslip()
+                payslip.state = 'done'
+                self.company.partner_id.street = calle
+                with self.assertRaises(UserError) as error:
+                    payslip.action_generate_ne_xml()
+                for texto in (self.company.name, 'NIE038'):
+                    self.assertIn(texto, error.exception.args[0])
+                self.assertFalse(payslip.l10n_co_ne_consecutive)
+                self.company.partner_id.street = 'Calle Prueba Compañía # 1-1'
+
     def test_lugar_trabajo_default_usa_los_4_de_la_compania(self):
         """H-018 (2026-10-11), punto (a): un empleado sin Dirección de Trabajo propia
         hereda la de la compañía (address_id, compute nativo) -- los 4 atributos

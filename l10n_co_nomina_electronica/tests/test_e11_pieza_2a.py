@@ -19,6 +19,9 @@ _PREFIJO = 'hr_salary_rule_category_'
 _SECCIONES = {
     'devengados_salariales': 'devengados', 'devengados_no_salariales': 'devengados', 'horas_extra': 'devengados',
     'prestaciones': 'devengados', 'vacaciones': 'devengados', 'incapacidades': 'devengados',
+    'reintegros': 'devengados',          # .341: «Reintegro» a favor del trabajador
+    'cesantias_fondo': 'devengados',     # Q-78 (.358): cesantías anuales que se consignan al fondo (devengado fuera del neto)
+    'cesantias_pagadas': 'devengados',   # Q-134 (.363): cesantías de años anteriores que paga la liquidación (en el neto, fuera del devengado)
     'deducciones': 'deducciones', 'seguridad_social_emp': 'deducciones',
     'seguridad_social_cia': 'costo_empresa', 'provisiones': 'costo_empresa',
     'acumuladores_internos': 'bases',      # .294 (pieza 4a): los acumuladores son la sección «Bases» de «Cálculo del salario»
@@ -34,7 +37,7 @@ _EJEMPLOS_NO_AJUSTABLES = ('CO_SALUD_EMP', 'CO_PENSION_EMP', 'CO_FSP', 'CO_RETEF
                            'CO_PROV_PRIMA', 'CO_PROV_CESANTIAS', 'CO_PROV_INT_CES', 'CO_PROV_VACACIONES',                             # provisiones
                            'CO_IBC_SALARIAL', 'CO_IBC_SP', 'CO_DIAS_SP', 'CO_SS_BASE_IBC', 'CO_RETEFUENTE_BASE_GROSS',                 # bases y acumuladores
                            'CO_INC_COMUN', 'CO_LIC_MAT', 'CO_VAC',                                                                     # con efecto directo en el IBC
-                           'CO_AUX_TRANS', 'CO_PRIMA', 'CO_CESANTIAS', 'CO_INT_CES', 'CO_INDEMNIZ', 'CO_APOYO_SOST',                  # los calcula una fórmula de ley: a la baja es pagar de menos
+                           'CO_AUX_TRANS', 'CO_PRIMA', 'CO_CESANTIAS', 'CO_INT_CES', 'CO_INT_CES_ANT', 'CO_INDEMNIZ', 'CO_APOYO_SOST',                  # los calcula una fórmula de ley: a la baja es pagar de menos
                            'CO_NETO', 'CO_BRUTO')                                                                                     # totales
 _UNIDAD_REGLAS = {
     'CO_BASICO': 'dias', 'CO_AUX_TRANS': 'dias', 'CO_INC_COMUN': 'dias', 'CO_INC_LABORAL': 'dias', 'CO_LIC_MAT': 'dias',
@@ -113,9 +116,9 @@ class TestE11Pieza2a(TransactionCase):
         self.assertFalse(self.env['hr.salary.rule'].default_get(['l10n_co_ne_ajustable']).get('l10n_co_ne_ajustable'),
                          'Una regla nueva NO es ajustable hasta que se marque')
 
-    def test_usan_conceptos_de_pago_la_general_la_prima_y_la_liquidacion(self):
+    def test_usan_conceptos_de_pago_la_general_la_prima_la_liquidacion_y_las_cesantias(self):
         con = self.env['hr.payroll.structure']
-        for xmlid in ('hr_payroll_structure_co_nomina', 'hr_payroll_structure_co_prima', 'hr_payroll_structure_co_liquidacion'):
+        for xmlid in ('hr_payroll_structure_co_nomina', 'hr_payroll_structure_co_prima', 'hr_payroll_structure_co_liquidacion', 'hr_payroll_structure_co_cesantias'):          # Q-78
             con |= self.env.ref('l10n_co_nomina_electronica.%s' % xmlid)
         for estructura in self._del_modulo('hr.payroll.structure'):
             self.assertEqual(estructura.l10n_co_ne_conceptos_de_pago, estructura in con, estructura.name)
@@ -153,7 +156,7 @@ class TestE11Pieza2a(TransactionCase):
         general = self.env.ref('l10n_co_nomina_electronica.hr_payroll_structure_co_nomina')
         otras = self._del_modulo('hr.salary.rule').filtered(lambda r: r.struct_id != general)
         self.assertTrue(otras)
-        self.assertEqual(sorted(otras.filtered('l10n_co_ne_ajustable').mapped('code')), ['CO_LIQ_CESANTIAS', 'CO_LIQ_INT_CES', 'CO_LIQ_PRIMA', 'CO_LIQ_VACACIONES', 'CO_PRIMA_VALOR'],
+        self.assertEqual(sorted(otras.filtered('l10n_co_ne_ajustable').mapped('code')), ['CO_CES_INT', 'CO_CES_VALOR', 'CO_LIQ_CESANTIAS', 'CO_LIQ_INT_CES', 'CO_LIQ_PRIMA', 'CO_LIQ_VACACIONES', 'CO_PRIMA_VALOR'],          # Q-78: las cesantías anuales y sus intereses, igual que en la liquidación
                          '.328 (pedido de David): en las demás estructuras solo son ajustables la prima, las cesantías, sus intereses y las vacaciones compensadas')
         self.assertFalse(otras.filtered('l10n_co_ne_unidad'))
 

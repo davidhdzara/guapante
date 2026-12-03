@@ -92,6 +92,22 @@
             <field name="l10n_co_ne_seccion_concepto">costo_empresa</field>
         </record>
 
+        <record id="hr_salary_rule_category_cesantias_fondo" model="hr.salary.rule.category">
+            <field name="name">Cesantías por consignar al fondo</field>
+            <field name="code">CES_FONDO</field>
+            <field name="note">Q-78 (Ley 50/1990 art. 99): cesantías anuales liquidadas, que se consignan al fondo del trabajador. Se informan como devengado pero no entran al neto que se paga al empleado: sin parent_id,
+fuera de categories['DEV']/['PREST'].</field>
+            <field name="l10n_co_ne_seccion_concepto">devengados</field>
+        </record>
+
+        <record id="hr_salary_rule_category_cesantias_pagadas" model="hr.salary.rule.category">
+            <field name="name">Cesantías de años anteriores pagadas al trabajador</field>
+            <field name="code">CES_PAGO_ANT</field>
+            <field name="note">Q-134 (Ley 50/1990 art. 99 num. 4): al terminar el contrato, cesantías de recibos anuales sin consignar que se pagan al trabajador. Entran al neto; no son devengado del periodo (ya se informaron
+por devengo en diciembre): sin parent_id, fuera de categories['DEV'].</field>
+            <field name="l10n_co_ne_seccion_concepto">devengados</field>
+        </record>
+
         <record id="hr_salary_rule_category_totales_display" model="hr.salary.rule.category">
             <field name="name">Totales (solo display)</field>
             <field name="code">TOT_DISPLAY</field>
@@ -164,6 +180,7 @@
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="True"/>
             <field name="l10n_co_ne_base_vacaciones" eval="True"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">10</field>
             <field name="category_id" ref="hr_salary_rule_category_devengados_salariales"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -174,7 +191,7 @@
 # fuente, para que SueldoTrabajado y el DiasTrabajados del XML (NIE069/NIE070) cuenten
 # exactamente lo mismo. Antes este calculo estaba duplicado aqui Y en el XML builder con
 # un conteo distinto (WORK100), produciendo un DiasTrabajados incoherente con el sueldo.
-_dias_mes = payslip._rule_parameter('l10n_co_dias_mes_comercial', payslip.date_from)
+_dias_mes = payslip._rule_parameter('l10n_co_dias_mes_comercial', payslip._ne_fecha_parametros())
 dias_pagables = payslip._ne_dias_pagables()
 # H-F1-09: el sueldo del contrato de un aprendiz es su apoyo de sostenimiento y lo pagan CO_APOYO_SOST o CO_APOYO_SOST_PRAC: aqui la linea queda en 0 con sus dias (los leen la colilla, PILA y el XML).
 # El metodo da error si el recibo trae la novedad antigua del apoyo o si el contrato del aprendiz tiene sueldo 0.
@@ -195,6 +212,7 @@ result_qty = dias_pagables
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="True"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">15</field>
             <field name="category_id" ref="hr_salary_rule_category_devengados_no_salariales"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -202,16 +220,16 @@ result_qty = dias_pagables
             <field name="condition_python">
 # Aplica si salario &lt;= tope de SMMLV (parametro l10n_co_aux_transporte_tope_smmlv), no es salario integral y el regimen del contrato lo paga: el aprendiz en etapa lectiva no recibe auxilio de transporte
 # (Circular MinTrabajo 083 de 2025, num. 4, Cuadro 1), la practica y la formacion dual si. UNA sola decision, ``payslip._ne_regimen_cotizante()`` (tabla l10n_co_aprendiz_etapas, quinta columna).
-result = contract.wage &lt;= payslip._rule_parameter('l10n_co_smmlv', payslip.date_from) * payslip._rule_parameter('l10n_co_aux_transporte_tope_smmlv', payslip.date_from) and not contract.l10n_co_ne_integral_salary and payslip._ne_regimen_cotizante()['paga_auxilio_transporte']
+result = contract.wage &lt;= payslip._rule_parameter('l10n_co_smmlv', payslip._ne_fecha_parametros()) * payslip._rule_parameter('l10n_co_aux_transporte_tope_smmlv', payslip._ne_fecha_parametros()) and not contract.l10n_co_ne_integral_salary and payslip._ne_regimen_cotizante()['paga_auxilio_transporte']
             </field>
             <field name="amount_select">code</field>
             <field name="amount_python_compute">
 # H-009 (2026-10-06): dias_pagables sale de HrPayslip._ne_dias_pagables() -- misma unica
 # fuente que usa CO_BASICO (hr_salary_rule_co_basico), ya no se duplica aqui el calculo de
 # "mes comercial" ni el ajuste por dias no remunerados.
-_dias_mes = payslip._rule_parameter('l10n_co_dias_mes_comercial', payslip.date_from)
+_dias_mes = payslip._rule_parameter('l10n_co_dias_mes_comercial', payslip._ne_fecha_parametros())
 dias_pagables = payslip._ne_dias_pagables()
-result = payslip._rule_parameter('l10n_co_aux_transporte', payslip.date_from) / _dias_mes
+result = payslip._rule_parameter('l10n_co_aux_transporte', payslip._ne_fecha_parametros()) / _dias_mes
 result_qty = dias_pagables
             </field>
             <field name="appears_on_payslip" eval="True"/>
@@ -229,6 +247,7 @@ result_qty = dias_pagables
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="True"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="True"/>
             <field name="sequence">20</field>
             <field name="category_id" ref="hr_salary_rule_category_horas_extra"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -237,8 +256,8 @@ result_qty = dias_pagables
             <field name="amount_select">code</field>
             <field name="amount_python_compute">
 # HED = valor hora * factor_hed (jornada/recargos vigentes a la fecha)
-valor_hora = contract.wage / payslip._rule_parameter('l10n_co_horas_mensuales', payslip.date_from)
-result = valor_hora * payslip._rule_parameter('l10n_co_factor_hed', payslip.date_from) 
+valor_hora = contract.wage / payslip._rule_parameter('l10n_co_horas_mensuales', payslip._ne_fecha_parametros())
+result = valor_hora * payslip._rule_parameter('l10n_co_factor_hed', payslip._ne_fecha_parametros()) 
 result_qty = inputs['CO_HED'].amount
             </field>
             <field name="appears_on_payslip" eval="True"/>
@@ -254,6 +273,7 @@ result_qty = inputs['CO_HED'].amount
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="True"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="True"/>
             <field name="sequence">21</field>
             <field name="category_id" ref="hr_salary_rule_category_horas_extra"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -262,8 +282,8 @@ result_qty = inputs['CO_HED'].amount
             <field name="amount_select">code</field>
             <field name="amount_python_compute">
 # HEN = valor hora * factor_hen (jornada/recargos vigentes a la fecha)
-valor_hora = contract.wage / payslip._rule_parameter('l10n_co_horas_mensuales', payslip.date_from)
-result = valor_hora * payslip._rule_parameter('l10n_co_factor_hen', payslip.date_from) 
+valor_hora = contract.wage / payslip._rule_parameter('l10n_co_horas_mensuales', payslip._ne_fecha_parametros())
+result = valor_hora * payslip._rule_parameter('l10n_co_factor_hen', payslip._ne_fecha_parametros()) 
 result_qty = inputs['CO_HEN'].amount
             </field>
             <field name="appears_on_payslip" eval="True"/>
@@ -279,6 +299,7 @@ result_qty = inputs['CO_HEN'].amount
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="True"/>
             <field name="l10n_co_ne_base_vacaciones" eval="True"/>
+            <field name="l10n_co_ne_promedia_variable" eval="True"/>
             <field name="sequence">22</field>
             <field name="category_id" ref="hr_salary_rule_category_horas_extra"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -287,8 +308,8 @@ result_qty = inputs['CO_HEN'].amount
             <field name="amount_select">code</field>
             <field name="amount_python_compute">
 # HRN = valor hora * factor_hrn (jornada/recargos vigentes a la fecha)
-valor_hora = contract.wage / payslip._rule_parameter('l10n_co_horas_mensuales', payslip.date_from)
-result = valor_hora * payslip._rule_parameter('l10n_co_factor_hrn', payslip.date_from) 
+valor_hora = contract.wage / payslip._rule_parameter('l10n_co_horas_mensuales', payslip._ne_fecha_parametros())
+result = valor_hora * payslip._rule_parameter('l10n_co_factor_hrn', payslip._ne_fecha_parametros()) 
 result_qty = inputs['CO_HRN'].amount
             </field>
             <field name="appears_on_payslip" eval="True"/>
@@ -304,6 +325,7 @@ result_qty = inputs['CO_HRN'].amount
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="True"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="True"/>
             <field name="sequence">23</field>
             <field name="category_id" ref="hr_salary_rule_category_horas_extra"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -312,8 +334,8 @@ result_qty = inputs['CO_HRN'].amount
             <field name="amount_select">code</field>
             <field name="amount_python_compute">
 # HEDDF = valor hora * factor_heddf (jornada/recargos vigentes a la fecha)
-valor_hora = contract.wage / payslip._rule_parameter('l10n_co_horas_mensuales', payslip.date_from)
-result = valor_hora * payslip._rule_parameter('l10n_co_factor_heddf', payslip.date_from) 
+valor_hora = contract.wage / payslip._rule_parameter('l10n_co_horas_mensuales', payslip._ne_fecha_parametros())
+result = valor_hora * payslip._rule_parameter('l10n_co_factor_heddf', payslip._ne_fecha_parametros()) 
 result_qty = inputs['CO_HEDDF'].amount
             </field>
             <field name="appears_on_payslip" eval="True"/>
@@ -329,6 +351,7 @@ result_qty = inputs['CO_HEDDF'].amount
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="True"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="True"/>
             <field name="sequence">24</field>
             <field name="category_id" ref="hr_salary_rule_category_horas_extra"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -337,8 +360,8 @@ result_qty = inputs['CO_HEDDF'].amount
             <field name="amount_select">code</field>
             <field name="amount_python_compute">
 # HENDF = valor hora * factor_hendf (jornada/recargos vigentes a la fecha)
-valor_hora = contract.wage / payslip._rule_parameter('l10n_co_horas_mensuales', payslip.date_from)
-result = valor_hora * payslip._rule_parameter('l10n_co_factor_hendf', payslip.date_from) 
+valor_hora = contract.wage / payslip._rule_parameter('l10n_co_horas_mensuales', payslip._ne_fecha_parametros())
+result = valor_hora * payslip._rule_parameter('l10n_co_factor_hendf', payslip._ne_fecha_parametros()) 
 result_qty = inputs['CO_HENDF'].amount
             </field>
             <field name="appears_on_payslip" eval="True"/>
@@ -354,6 +377,7 @@ result_qty = inputs['CO_HENDF'].amount
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="True"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="True"/>
             <field name="sequence">25</field>
             <field name="category_id" ref="hr_salary_rule_category_horas_extra"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -362,7 +386,7 @@ result_qty = inputs['CO_HENDF'].amount
             <field name="amount_select">code</field>
             <field name="amount_python_compute">
 # HRDDF = valor hora * factor_hrddf (jornada/recargos vigentes a la fecha)
-valor_hora = contract.wage / payslip._rule_parameter('l10n_co_horas_mensuales', payslip.date_from)
+valor_hora = contract.wage / payslip._rule_parameter('l10n_co_horas_mensuales', payslip._ne_fecha_parametros())
 # H-F1-07: el factor lo decide payslip._ne_factor_dominical (la compañia elige «valor de la hora + recargo del dia de descanso» o «solo el recargo del dia de descanso»)
 result = valor_hora * payslip._ne_factor_dominical('CO_HRDDF')
 result_qty = inputs['CO_HRDDF'].amount
@@ -380,6 +404,7 @@ result_qty = inputs['CO_HRDDF'].amount
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="True"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="True"/>
             <field name="sequence">26</field>
             <field name="category_id" ref="hr_salary_rule_category_horas_extra"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -388,7 +413,7 @@ result_qty = inputs['CO_HRDDF'].amount
             <field name="amount_select">code</field>
             <field name="amount_python_compute">
 # HRNDF = valor hora * factor_hrndf (jornada/recargos vigentes a la fecha)
-valor_hora = contract.wage / payslip._rule_parameter('l10n_co_horas_mensuales', payslip.date_from)
+valor_hora = contract.wage / payslip._rule_parameter('l10n_co_horas_mensuales', payslip._ne_fecha_parametros())
 # H-F1-07: el factor lo decide payslip._ne_factor_dominical (la compañia elige «valor de la hora + recargo del dia de descanso» o «solo el recargo del dia de descanso»)
 result = valor_hora * payslip._ne_factor_dominical('CO_HRNDF')
 result_qty = inputs['CO_HRNDF'].amount
@@ -407,6 +432,7 @@ result_qty = inputs['CO_HRNDF'].amount
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="True"/>
             <field name="l10n_co_ne_base_vacaciones" eval="True"/>
+            <field name="l10n_co_ne_promedia_variable" eval="True"/>
             <field name="sequence">30</field>
             <field name="category_id" ref="hr_salary_rule_category_devengados_salariales"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -427,6 +453,7 @@ result_qty = inputs['CO_HRNDF'].amount
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="True"/>
             <field name="l10n_co_ne_base_vacaciones" eval="True"/>
+            <field name="l10n_co_ne_promedia_variable" eval="True"/>
             <field name="sequence">35</field>
             <field name="category_id" ref="hr_salary_rule_category_devengados_salariales"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -446,6 +473,7 @@ result_qty = inputs['CO_HRNDF'].amount
             <field name="l10n_co_ne_vigilar_habitualidad" eval="True"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">36</field>
             <field name="category_id" ref="hr_salary_rule_category_devengados_no_salariales"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -467,6 +495,7 @@ result_qty = inputs['CO_HRNDF'].amount
             <field name="l10n_co_ne_vigilar_habitualidad" eval="True"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">37</field>
             <field name="category_id" ref="hr_salary_rule_category_devengados_no_salariales"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -488,6 +517,7 @@ result_qty = inputs['CO_HRNDF'].amount
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="True"/>
             <field name="l10n_co_ne_base_vacaciones" eval="True"/>
+            <field name="l10n_co_ne_promedia_variable" eval="True"/>
             <field name="sequence">38</field>
             <field name="category_id" ref="hr_salary_rule_category_devengados_salariales"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -507,6 +537,7 @@ result_qty = inputs['CO_HRNDF'].amount
             <field name="l10n_co_ne_vigilar_habitualidad" eval="True"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">39</field>
             <field name="category_id" ref="hr_salary_rule_category_devengados_no_salariales"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -528,6 +559,7 @@ result_qty = inputs['CO_HRNDF'].amount
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">40</field>
             <field name="category_id" ref="hr_salary_rule_category_devengados_no_salariales"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -549,6 +581,7 @@ result_qty = inputs['CO_HRNDF'].amount
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">41</field>
             <field name="category_id" ref="hr_salary_rule_category_devengados_no_salariales"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -572,6 +605,7 @@ result_qty = inputs['CO_HRNDF'].amount
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">50</field>
             <field name="category_id" ref="hr_salary_rule_category_incapacidades"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -613,6 +647,7 @@ result = _pago / dias if dias else 0.0
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">51</field>
             <field name="category_id" ref="hr_salary_rule_category_incapacidades"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -643,6 +678,7 @@ result = _pago / dias if dias else 0.0
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">55</field>
             <field name="category_id" ref="hr_salary_rule_category_incapacidades"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -674,6 +710,7 @@ result = _pago / dias if dias else 0.0
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">56</field>
             <field name="category_id" ref="hr_salary_rule_category_incapacidades"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -705,6 +742,7 @@ result = _pago / dias if dias else 0.0
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="True"/>
             <field name="l10n_co_ne_base_vacaciones" eval="True"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">57</field>
             <field name="category_id" ref="hr_salary_rule_category_incapacidades"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -718,7 +756,7 @@ result = _dias_aus > 0 or _dias_inp > 0
 # H-013 (2026-10-08): dias desde Ausencias o input manual de respaldo, nunca los dos --
 # ver _ne_dias_novedad().
 dias = payslip._ne_dias_novedad('CO_LIC_REM', 'CO_LIC_REM', inputs, worked_days)
-result = contract.wage / payslip._rule_parameter('l10n_co_dias_mes_comercial', payslip.date_from)
+result = contract.wage / payslip._rule_parameter('l10n_co_dias_mes_comercial', payslip._ne_fecha_parametros())
 result_qty = dias
             </field>
             <field name="appears_on_payslip" eval="True"/>
@@ -734,6 +772,7 @@ result_qty = dias
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">58</field>
             <field name="category_id" ref="hr_salary_rule_category_incapacidades"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -759,6 +798,7 @@ result = _dias_aus > 0 or _dias_inp > 0
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="True"/>
             <field name="l10n_co_ne_base_vacaciones" eval="True"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">60</field>
             <field name="category_id" ref="hr_salary_rule_category_vacaciones"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -775,7 +815,8 @@ result = _dias_aus > 0 or _dias_inp > 0
 # Guapante, es una duda normativa que David resuelve aparte, no se inventa regla propia
 # aqui) o, de respaldo, del input manual -- nunca los dos a la vez.
 dias = payslip._ne_dias_novedad('CO_VAC', 'CO_VAC', inputs, worked_days)
-result = contract.wage / payslip._rule_parameter('l10n_co_dias_mes_comercial', payslip.date_from)
+# Q-116 (CST art. 192): sueldo más el promedio variable anterior a cada ausencia
+result = payslip._ne_valor_dia_vacaciones()
 result_qty = dias
             </field>
             <field name="appears_on_payslip" eval="True"/>
@@ -791,6 +832,7 @@ result_qty = dias
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">61</field>
             <field name="category_id" ref="hr_salary_rule_category_vacaciones"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -813,6 +855,7 @@ result_qty = dias
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">70</field>
             <field name="category_id" ref="hr_salary_rule_category_prestaciones"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -837,6 +880,7 @@ result = inputs['CO_PRIMA'].amount
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">71</field>
             <field name="category_id" ref="hr_salary_rule_category_prestaciones"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -856,12 +900,13 @@ result = inputs['CO_CESANTIAS'].amount
         </record>
 
         <record id="hr_salary_rule_co_int_cesantias" model="hr.salary.rule">
-            <field name="name">Intereses sobre Cesantías</field>
+            <field name="name">Intereses sobre cesantías del año en curso</field>
             <field name="code">CO_INT_CES</field>
             <field name="l10n_co_ne_ajustable" eval="False"/>
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">72</field>
             <field name="category_id" ref="hr_salary_rule_category_prestaciones"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -869,10 +914,34 @@ result = inputs['CO_CESANTIAS'].amount
             <field name="condition_python">result = inputs.get('CO_INT_CES') and inputs.get('CO_INT_CES').amount > 0</field>
             <field name="amount_select">code</field>
             <field name="amount_python_compute">
+# Intereses del AÑO EN CURSO (el recibo anual y la liquidación los restan).
 # Traslada al recibo el valor de intereses sobre cesantías ya calculado
 # como input -- ver CO_LIQ_INT_CES en hr_payroll_structure_special_data.xml
 # y la provisión mensual en hr_provision.py (esta regla no recalcula).
 result = inputs['CO_INT_CES'].amount
+            </field>
+            <field name="appears_on_payslip" eval="True"/>
+            <field name="l10n_co_ne_dian_concept">InteresesCesantias</field>
+            <field name="l10n_co_ugpp_payment_type">tp_prestaciones</field>
+        </record>
+
+        <record id="hr_salary_rule_co_int_cesantias_ant" model="hr.salary.rule">
+            <field name="name">Intereses sobre cesantías de años anteriores</field>
+            <field name="code">CO_INT_CES_ANT</field>
+            <field name="l10n_co_ne_ajustable" eval="False"/>
+            <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
+            <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
+            <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
+            <field name="sequence">73</field>
+            <field name="category_id" ref="hr_salary_rule_category_prestaciones"/>
+            <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
+            <field name="condition_select">python</field>
+            <field name="condition_python">result = inputs.get('CO_INT_CES_ANT') and inputs.get('CO_INT_CES_ANT').amount > 0</field>
+            <field name="amount_select">code</field>
+            <field name="amount_python_compute">
+# Intereses de un año anterior pagados en esta nómina (p. ej. liquidados fuera del sistema): no se restan de los de este año.
+result = inputs['CO_INT_CES_ANT'].amount
             </field>
             <field name="appears_on_payslip" eval="True"/>
             <field name="l10n_co_ne_dian_concept">InteresesCesantias</field>
@@ -887,6 +956,7 @@ result = inputs['CO_INT_CES'].amount
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">80</field>
             <field name="category_id" ref="hr_salary_rule_category_devengados_no_salariales"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -899,7 +969,7 @@ result = _regimen['es_aprendiz'] and not _regimen['causa_prestaciones']
             <field name="amount_select">code</field>
             <field name="amount_python_compute">
 # H-F1-09: el apoyo de sostenimiento es el SUELDO DEL CONTRATO (unica fuente; ya no se carga como novedad), por los dias pagables del periodo, igual que el sueldo.
-result = contract.wage / payslip._rule_parameter('l10n_co_dias_mes_comercial', payslip.date_from)
+result = contract.wage / payslip._rule_parameter('l10n_co_dias_mes_comercial', payslip._ne_fecha_parametros())
 result_qty = payslip._ne_dias_pagables()
             </field>
             <field name="l10n_co_ne_unidad">dias</field>
@@ -918,6 +988,7 @@ result_qty = payslip._ne_dias_pagables()
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="True"/>
             <field name="l10n_co_ne_base_vacaciones" eval="True"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">81</field>
             <field name="category_id" ref="hr_salary_rule_category_devengados_no_salariales"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -930,7 +1001,7 @@ result = _regimen['es_aprendiz'] and _regimen['causa_prestaciones']
             <field name="amount_select">code</field>
             <field name="amount_python_compute">
 # H-F1-09: el apoyo de sostenimiento es el SUELDO DEL CONTRATO (unica fuente; ya no se carga como novedad), por los dias pagables del periodo, igual que el sueldo.
-result = contract.wage / payslip._rule_parameter('l10n_co_dias_mes_comercial', payslip.date_from)
+result = contract.wage / payslip._rule_parameter('l10n_co_dias_mes_comercial', payslip._ne_fecha_parametros())
 result_qty = payslip._ne_dias_pagables()
             </field>
             <field name="l10n_co_ne_unidad">dias</field>
@@ -948,6 +1019,7 @@ result_qty = payslip._ne_dias_pagables()
             <field name="l10n_co_ne_vigilar_habitualidad" eval="True"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">85</field>
             <field name="category_id" ref="hr_salary_rule_category_devengados_no_salariales"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -968,6 +1040,7 @@ result_qty = payslip._ne_dias_pagables()
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">86</field>
             <field name="category_id" ref="hr_salary_rule_category_devengados_no_salariales"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -991,7 +1064,9 @@ result_qty = payslip._ne_dias_pagables()
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
-            <field name="sequence">99</field>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
+            <!-- .341: despues de TODOS los devengados (el «Reintegro» va en la 190 para no cambiar retencion, embargo ni libranza). Ninguna regla lee este total; lo usa gross_wage. -->
+            <field name="sequence">195</field>
             <!-- Bug critico corregido: categoria propia era DEV (la misma que
                  lee en amount_python_compute), y CO_NETO (seq 200) volvia a
                  leer categories['DEV'] DESPUES de que este subtotal ya se
@@ -1022,6 +1097,7 @@ result_qty = payslip._ne_dias_pagables()
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">100</field>
             <field name="category_id" ref="hr_salary_rule_category_seguridad_social_emp"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1040,7 +1116,7 @@ result = payslip._ne_regimen_cotizante()['etapa'] != 'lectiva'
 # para H-017b -- no cambian aqui.
 ibc = max(0.0, result_rules['CO_IBC_SP']['total'] - result_rules['CO_IBC_SLN']['total'])  # IBC unico (H-017b); en SLN el trabajador no paga su cuota ni nadie la asume
 result = -abs(ibc)
-result_rate = payslip._rule_parameter('l10n_co_pct_salud_empleado', payslip.date_from)
+result_rate = payslip._rule_parameter('l10n_co_pct_salud_empleado', payslip._ne_fecha_parametros())
             </field>
             <field name="appears_on_payslip" eval="True"/>
             <field name="l10n_co_ne_dian_concept">Salud</field>
@@ -1053,6 +1129,7 @@ result_rate = payslip._rule_parameter('l10n_co_pct_salud_empleado', payslip.date
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">101</field>
             <field name="category_id" ref="hr_salary_rule_category_seguridad_social_emp"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1066,7 +1143,7 @@ result = not payslip._ne_no_cotiza_pension()
 # H-017a (2026-10-11): misma fuente que CO_SALUD_EMP -- ver _ne_ibc_seguridad_social().
 ibc = max(0.0, result_rules['CO_IBC_SP']['total'] - result_rules['CO_IBC_SLN']['total'])  # IBC unico (H-017b); en SLN el trabajador no paga su cuota ni nadie la asume
 result = -abs(ibc)
-result_rate = payslip._rule_parameter('l10n_co_pct_pension_empleado', payslip.date_from)
+result_rate = payslip._rule_parameter('l10n_co_pct_pension_empleado', payslip._ne_fecha_parametros())
             </field>
             <field name="appears_on_payslip" eval="True"/>
             <field name="l10n_co_ne_dian_concept">FondoPension</field>
@@ -1079,53 +1156,20 @@ result_rate = payslip._rule_parameter('l10n_co_pct_pension_empleado', payslip.da
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">102</field>
             <field name="category_id" ref="hr_salary_rule_category_seguridad_social_emp"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
             <field name="condition_select">python</field>
             <field name="condition_python">
-# Aplica desde fsp_umbral_base SMMLV (Art. 27 Ley 100/1993)
-# H-017a (2026-10-11): misma fuente que CO_SALUD_EMP -- ver _ne_ibc_seguridad_social().
-# H-F1-06: el FSP es parte de la cotizacion a pension: no aplica si el empleado no cotiza a pension (payslip._ne_no_cotiza_pension())
-SMMLV = payslip._rule_parameter('l10n_co_smmlv', payslip.date_from)
-_umbral_base = payslip._rule_parameter('l10n_co_fsp_umbral_base', payslip.date_from)
-ibc = max(0.0, result_rules['CO_IBC_SP']['total'] - result_rules['CO_IBC_SLN']['total'])  # IBC unico (H-017b); en SLN el trabajador no paga su cuota ni nadie la asume
-result = ibc &gt;= SMMLV * _umbral_base and not payslip._ne_no_cotiza_pension()
+# CC-02: por MES en el recibo que lo completa (hr.payslip._ne_fsp). En SLN el trabajador no paga su cuota; quien no cotiza pensión no aporta.
+result = not payslip._ne_no_cotiza_pension() and payslip._ne_fsp(result_rules)[0] &gt; 0
             </field>
             <field name="amount_select">code</field>
             <field name="amount_python_compute">
-# Tabla FSP: Art. 27 Ley 100/1993 (mod. Ley 797/2003) + Decreto 4982/2007.
-# Tarifa base desde fsp_umbral_base SMMLV, escala adicional por tramos
-# desde fsp_umbral_tier1 SMMLV (tramos de subsistencia).
-# H-017a (2026-10-11): misma fuente que CO_SALUD_EMP -- ver _ne_ibc_seguridad_social().
-SMMLV = payslip._rule_parameter('l10n_co_smmlv', payslip.date_from)
-ibc = max(0.0, result_rules['CO_IBC_SP']['total'] - result_rules['CO_IBC_SLN']['total'])  # IBC unico (H-017b); en SLN el trabajador no paga su cuota ni nadie la asume
-
-_pct_base = payslip._rule_parameter('l10n_co_fsp_pct_base', payslip.date_from) / 100
-_umbral_t1 = payslip._rule_parameter('l10n_co_fsp_umbral_tier1', payslip.date_from)
-_umbral_t2 = payslip._rule_parameter('l10n_co_fsp_umbral_tier2', payslip.date_from)
-_umbral_t3 = payslip._rule_parameter('l10n_co_fsp_umbral_tier3', payslip.date_from)
-_umbral_t4 = payslip._rule_parameter('l10n_co_fsp_umbral_tier4', payslip.date_from)
-_umbral_t5 = payslip._rule_parameter('l10n_co_fsp_umbral_tier5', payslip.date_from)
-_pct_t1 = payslip._rule_parameter('l10n_co_fsp_pct_tier1', payslip.date_from) / 100
-_pct_t2 = payslip._rule_parameter('l10n_co_fsp_pct_tier2', payslip.date_from) / 100
-_pct_t3 = payslip._rule_parameter('l10n_co_fsp_pct_tier3', payslip.date_from) / 100
-_pct_t4 = payslip._rule_parameter('l10n_co_fsp_pct_tier4', payslip.date_from) / 100
-_pct_t5 = payslip._rule_parameter('l10n_co_fsp_pct_tier5', payslip.date_from) / 100
-
-pct = _pct_base
-if ibc >= SMMLV * _umbral_t5:
-    pct = _pct_t5
-elif ibc >= SMMLV * _umbral_t4:
-    pct = _pct_t4
-elif ibc >= SMMLV * _umbral_t3:
-    pct = _pct_t3
-elif ibc >= SMMLV * _umbral_t2:
-    pct = _pct_t2
-elif ibc >= SMMLV * _umbral_t1:
-    pct = _pct_t1
-result = -abs(ibc)
-result_rate = pct * 100
+_base, _pct = payslip._ne_fsp(result_rules)
+result = -abs(_base)
+result_rate = _pct
             </field>
             <field name="appears_on_payslip" eval="True"/>
             <field name="l10n_co_ne_dian_concept">FondoSP</field>
@@ -1139,6 +1183,7 @@ result_rate = pct * 100
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">86</field>
             <field name="category_id" ref="hr_salary_rule_category_acumuladores_internos"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1156,6 +1201,7 @@ result_rate = pct * 100
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">87</field>
             <field name="category_id" ref="hr_salary_rule_category_acumuladores_internos"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1173,6 +1219,7 @@ result_rate = pct * 100
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">88</field>
             <field name="category_id" ref="hr_salary_rule_category_acumuladores_internos"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1190,6 +1237,7 @@ result_rate = pct * 100
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">89</field>
             <field name="category_id" ref="hr_salary_rule_category_acumuladores_internos"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1208,6 +1256,7 @@ result_rate = pct * 100
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">90</field>
             <field name="category_id" ref="hr_salary_rule_category_acumuladores_internos"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1225,6 +1274,7 @@ result_rate = pct * 100
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">91</field>
             <field name="category_id" ref="hr_salary_rule_category_acumuladores_internos"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1243,6 +1293,7 @@ result_rate = pct * 100
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">92</field>
             <field name="category_id" ref="hr_salary_rule_category_acumuladores_internos"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1260,6 +1311,7 @@ result_rate = pct * 100
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">93</field>
             <field name="category_id" ref="hr_salary_rule_category_acumuladores_internos"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1277,6 +1329,7 @@ result_rate = pct * 100
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">94</field>
             <field name="category_id" ref="hr_salary_rule_category_acumuladores_internos"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1299,6 +1352,7 @@ result = payslip._ne_ibc_limites(
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">95</field>
             <field name="category_id" ref="hr_salary_rule_category_acumuladores_internos"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1321,6 +1375,7 @@ result = payslip._ne_ibc_limites(
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">96</field>
             <field name="category_id" ref="hr_salary_rule_category_acumuladores_internos"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1328,7 +1383,7 @@ result = payslip._ne_ibc_limites(
             <field name="amount_select">code</field>
             <field name="amount_python_compute">
 # .299 (decisión del TL, 22-nov): el IBC de parafiscales es SOLO lo salarial: sin el 40 %, sin piso y sin techo (Ley 21/1982 art. 17; Ley 344/1996 art. 17).
-result = payslip._ne_ibc_parafiscales(result_rules['CO_IBC_SALARIAL']['total'], result_rules['CO_DIAS_PARAF']['total'])      # H-F1-09: el aprendiz en practica cotiza sobre 1 SMMLV
+result = payslip._ne_ibc_parafiscales(result_rules['CO_IBC_SALARIAL']['total'], result_rules['CO_DIAS_PARAF']['total'], payslip._ne_compensadas(result_rules))      # H-F1-09: el aprendiz en practica cotiza sobre 1 SMMLV; Q-08: compensadas
             </field>
             <field name="appears_on_payslip" eval="False"/>
             <field name="note">IBC de CCF, SENA e ICBF del recibo: solo lo salarial (sin el excedente del 40 %, sin piso ni techo; sin maternidad/paternidad).</field>
@@ -1341,6 +1396,7 @@ result = payslip._ne_ibc_parafiscales(result_rules['CO_IBC_SALARIAL']['total'], 
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">103</field>
             <field name="category_id" ref="hr_salary_rule_category_acumuladores_internos"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1364,6 +1420,58 @@ recibo ni afecta el neto.</field>
         </record>
 
         <!-- ==================== OTRAS DEDUCCIONES ==================== -->
+        <record id="hr_salary_rule_co_nom_prima_rete" model="hr.salary.rule">
+            <field name="name">Retención en la Fuente sobre Prima</field>
+            <field name="code">CO_PRIMA_RETE</field>
+            <field name="l10n_co_ne_ajustable" eval="False"/>
+            <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
+            <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
+            <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
+            <field name="sequence">108</field>
+            <field name="category_id" ref="hr_salary_rule_category_deducciones"/>
+            <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
+            <field name="condition_select">python</field>
+            <field name="condition_python">
+# Q-127: la prima de este recibo se retiene aparte, sobre la del semestre (E.T. art. 385)
+result = payslip._ne_rete_valor_concepto(result_rules, 'Primas') &gt; 0
+            </field>
+            <field name="amount_select">code</field>
+            <field name="amount_python_compute">
+_valor = payslip._ne_rete_prima(result_rules)
+result = -_valor if _valor &gt; 0 else 0
+            </field>
+            <field name="appears_on_payslip" eval="True"/>
+            <field name="l10n_co_ne_dian_concept">RetencionFuente</field>
+            <field name="note">Retención sobre la prima del semestre (recibos confirmados más este) menos lo ya retenido. No suma a la retención del mes.</field>
+        </record>
+
+        <record id="hr_salary_rule_co_retiro_rete" model="hr.salary.rule">
+            <field name="name">Retención en la Fuente sobre Pagos de Retiro</field>
+            <field name="code">CO_RETIRO_RETE</field>
+            <field name="l10n_co_ne_ajustable" eval="False"/>
+            <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
+            <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
+            <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
+            <field name="sequence">109</field>
+            <field name="category_id" ref="hr_salary_rule_category_deducciones"/>
+            <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
+            <field name="condition_select">python</field>
+            <field name="condition_python">
+# Q-127: indemnizacion y bonificacion por retiro (E.T. art. 401-3; DUR 1625/2016 art. 1.2.4.1.8)
+result = payslip._ne_rete_hay_retiro(result_rules)
+            </field>
+            <field name="amount_select">code</field>
+            <field name="amount_python_compute">
+_valor = payslip._ne_rete_retiro(result_rules)
+result = -_valor if _valor &gt; 0 else 0
+            </field>
+            <field name="appears_on_payslip" eval="True"/>
+            <field name="l10n_co_ne_dian_concept">RetencionFuente</field>
+            <field name="note">Indemnización: solo si el ingreso del mes del retiro supera el umbral en UVT. Bonificación: tarifa efectiva sobre el promedio. No suma a la retención del mes.</field>
+        </record>
+
         <record id="hr_salary_rule_co_retefuente" model="hr.salary.rule">
             <field name="name">Retención en la Fuente</field>
             <field name="code">CO_RETEFUENTE</field>
@@ -1371,6 +1479,7 @@ recibo ni afecta el neto.</field>
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">110</field>
             <field name="category_id" ref="hr_salary_rule_category_deducciones"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1402,6 +1511,7 @@ La depuracion incluye: aportes obligatorios, voluntarios, AFC, dependientes, ren
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">111</field>
             <field name="category_id" ref="hr_salary_rule_category_acumuladores_internos"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1433,6 +1543,7 @@ en meses futuros via payslip._sum().</field>
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">112</field>
             <field name="category_id" ref="hr_salary_rule_category_acumuladores_internos"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1462,6 +1573,7 @@ fijo de Procedimiento 2 (Art. 384 ET). No aparece en el recibo ni afecta el neto
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">113</field>
             <field name="category_id" ref="hr_salary_rule_category_acumuladores_internos"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1491,6 +1603,7 @@ NO es el IBC de los aportes («IBC Salud y Pension», CO_IBC_SP; H-QA-042). No a
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">114</field>
             <field name="category_id" ref="hr_salary_rule_category_acumuladores_internos"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1518,6 +1631,7 @@ muestra en «Cálculo del salario» cuando hay retencion y el limite recorto alg
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">121</field>
             <field name="category_id" ref="hr_salary_rule_category_deducciones"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1536,6 +1650,7 @@ muestra en «Cálculo del salario» cuando hay retencion y el limite recorto alg
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">122</field>
             <field name="category_id" ref="hr_salary_rule_category_deducciones"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1554,6 +1669,7 @@ muestra en «Cálculo del salario» cuando hay retencion y el limite recorto alg
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">123</field>
             <field name="category_id" ref="hr_salary_rule_category_deducciones"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1572,6 +1688,7 @@ muestra en «Cálculo del salario» cuando hay retencion y el limite recorto alg
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">124</field>
             <field name="category_id" ref="hr_salary_rule_category_deducciones"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1590,6 +1707,7 @@ muestra en «Cálculo del salario» cuando hay retencion y el limite recorto alg
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">118</field>
             <field name="category_id" ref="hr_salary_rule_category_deducciones"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1603,11 +1721,11 @@ result = (inputs.get('CO_EMBARGO') and inputs.get('CO_EMBARGO').amount &gt; 0) o
             </field>
             <field name="amount_select">code</field>
             <field name="amount_python_compute">
-# Topes Art. 155/156 CST, prelacion y piso de minimo vital (T-864/14, CSJ 2026):
+# Topes Art. 154 a 156 CST y prelacion (Q-126: el piso del SMMLV es solo del embargo civil):
 # la logica vive en hr.payslip._ne_embargos_calcular, que tambien persiste el
 # reparto por juzgado/beneficiario para el asiento contable. Base = salario
 # NETO de ley (esta regla corre antes de libranzas y deducciones voluntarias).
-_smmlv = payslip._rule_parameter('l10n_co_smmlv', payslip.date_from)
+_smmlv = payslip._rule_parameter('l10n_co_smmlv', payslip._ne_fecha_parametros())
 _salario_neto = categories['DEV'] + categories['DEDU']
 _manual = (inputs.get('CO_EMBARGO') and inputs.get('CO_EMBARGO').amount) or 0
 result = -payslip._ne_embargos_calcular(_salario_neto, _smmlv, _manual)
@@ -1625,6 +1743,7 @@ result_name = payslip._ne_nombre_embargo()
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">126</field>
             <field name="category_id" ref="hr_salary_rule_category_deducciones"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1643,6 +1762,7 @@ result_name = payslip._ne_nombre_embargo()
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">127</field>
             <field name="category_id" ref="hr_salary_rule_category_deducciones"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1661,6 +1781,7 @@ result_name = payslip._ne_nombre_embargo()
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">130</field>
             <field name="category_id" ref="hr_salary_rule_category_deducciones"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1682,6 +1803,7 @@ result_name = payslip._ne_nombre_embargo()
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">200</field>
             <field name="category_id" ref="hr_salary_rule_category_devengados"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1706,36 +1828,24 @@ result = payslip._ne_neto_redondeado(result_rules, 'DEV')</field>
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">300</field>
             <field name="category_id" ref="hr_salary_rule_category_seguridad_social_cia"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
             <field name="condition_select">python</field>
             <field name="condition_python">
-# Exonerados si son beneficiarios de la Ley 1607/2012 (Art. 114-1 ET)
-# El aporte de salud del empleador (8.5%) se exonera para
-# empleados con salario &lt; 10 SMMLV en empresas que apliquen Art. 114-1
-# Criterio centralizado en res.company._is_exonerado_parafiscales --
-# unica fuente de verdad, compartida con CO_SENA_CIA/CO_ICBF_CIA y con
-# el wizard de PILA.
-# Exoneracion evaluada sin la base SLN (no es remuneracion devengada). Guia del Min. Salud a los
-# operadores de informacion, "Cotizante exonerado aporte patronal en salud y reporte de la novedad
-# SLN": exonerado + SLN => la tarifa de salud a reportar es cero, tanto en dias laborados como SLN.
-ibc_sp = result_rules['CO_IBC_SP']['total']
-ibc_sln = result_rules['CO_IBC_SLN']['total']
-# H-F1-09: el aprendiz en etapa LECTIVA no tiene exoneracion del 114-1: la salud es de la empresa en su integridad (decision del TL del 22-nov, NO VERIFICADO el 114-1 en la lectiva)
-if payslip._ne_regimen_cotizante()['etapa'] == 'lectiva':
-    result = True
-else:
-    result = not employee.company_id._is_exonerado_parafiscales(max(0.0, ibc_sp - ibc_sln), payslip.date_from)
+# E.T. art. 114-1: una sola decisión por trabajador y mes (hr.payslip._ne_exoneracion_114_1), la misma de SENA, ICBF y la PILA. Con licencia no remunerada y exonerado, la tarifa patronal de salud es cero también
+# en esos días (guía del Min. Salud a los operadores). El aprendiz en etapa lectiva no se exonera (decisión del TL del 22-nov).
+result = not payslip._ne_exonerado_114_1(result_rules)
             </field>
             <field name="amount_select">code</field>
             <field name="amount_python_compute">
 ibc = result_rules['CO_IBC_SP']['total']
-_pct = payslip._rule_parameter('l10n_co_pct_salud_empleador', payslip.date_from)
+_pct = payslip._rule_parameter('l10n_co_pct_salud_empleador', payslip._ne_fecha_parametros())
 # H-F1-09: en la lectiva la empresa paga ademas la parte que en un dependiente descuenta al empleado: 12,5 % completo sobre 1 SMMLV, sin descuento al aprendiz (Ley 2466/2025 art. 21)
 if payslip._ne_regimen_cotizante()['etapa'] == 'lectiva':
-    _pct += payslip._rule_parameter('l10n_co_pct_salud_empleado', payslip.date_from)
-result = ibc * _pct / 100
+    _pct += payslip._rule_parameter('l10n_co_pct_salud_empleado', payslip._ne_fecha_parametros())
+result = ibc * _pct / 100 + payslip._ne_pendiente_114_1('CO_SALUD_CIA')          # CC-03: el cierre completa el mes
             </field>
             <field name="appears_on_payslip" eval="False"/>
         </record>
@@ -1747,6 +1857,7 @@ result = ibc * _pct / 100
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">301</field>
             <field name="category_id" ref="hr_salary_rule_category_seguridad_social_cia"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1760,7 +1871,7 @@ result = not payslip._ne_no_cotiza_pension()</field>
 ibc = result_rules['CO_IBC_SP']['total']
 if not employee.company_id.l10n_co_ne_pension_patronal_sln:
     ibc = max(0.0, ibc - result_rules['CO_IBC_SLN']['total'])
-result = ibc * payslip._rule_parameter('l10n_co_pct_pension_empleador', payslip.date_from) / 100
+result = ibc * payslip._rule_parameter('l10n_co_pct_pension_empleador', payslip._ne_fecha_parametros()) / 100
             </field>
             <field name="appears_on_payslip" eval="False"/>
         </record>
@@ -1772,6 +1883,7 @@ result = ibc * payslip._rule_parameter('l10n_co_pct_pension_empleador', payslip.
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">302</field>
             <field name="category_id" ref="hr_salary_rule_category_seguridad_social_cia"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1795,6 +1907,7 @@ result = ibc * payslip._ne_pct_arl() / 100
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">303</field>
             <field name="category_id" ref="hr_salary_rule_category_seguridad_social_cia"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1802,7 +1915,7 @@ result = ibc * payslip._ne_pct_arl() / 100
             <field name="amount_select">code</field>
             <field name="amount_python_compute">
 ibc = result_rules['CO_IBC_PARAF']['total']  # IBC unico del recibo (H-017b)
-result = ibc * payslip._rule_parameter('l10n_co_pct_ccf', payslip.date_from) / 100
+result = ibc * payslip._rule_parameter('l10n_co_pct_ccf', payslip._ne_fecha_parametros()) / 100
             </field>
             <field name="appears_on_payslip" eval="False"/>
         </record>
@@ -1814,23 +1927,19 @@ result = ibc * payslip._rule_parameter('l10n_co_pct_ccf', payslip.date_from) / 1
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">304</field>
             <field name="category_id" ref="hr_salary_rule_category_seguridad_social_cia"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
             <field name="condition_select">python</field>
             <field name="condition_python">
-# Exonerados si son beneficiarios de la Ley 1607/2012 (Art. 114-1 ET)
-# Empleados con salario &lt; 10 SMMLV están exonerados para ciertos empleadores
-# Criterio centralizado en res.company._is_exonerado_parafiscales --
-# unica fuente de verdad, compartida con CO_SALUD_CIA/CO_ICBF_CIA y con
-# el wizard de PILA.
-ibc = result_rules['CO_IBC_PARAF']['total']  # IBC unico del recibo (H-017b)
-result = not employee.company_id._is_exonerado_parafiscales(ibc, payslip.date_from)
+# E.T. art. 114-1: la misma decisión por trabajador y mes que la salud patronal y la PILA (hr.payslip._ne_exoneracion_114_1). El aprendiz en etapa lectiva no paga parafiscales.
+result = payslip._ne_regimen_cotizante()['etapa'] != 'lectiva' and not payslip._ne_exonerado_114_1(result_rules)
             </field>
             <field name="amount_select">code</field>
             <field name="amount_python_compute">
 ibc = result_rules['CO_IBC_PARAF']['total']  # IBC unico del recibo (H-017b)
-result = ibc * payslip._rule_parameter('l10n_co_pct_sena', payslip.date_from) / 100
+result = ibc * payslip._rule_parameter('l10n_co_pct_sena', payslip._ne_fecha_parametros()) / 100 + payslip._ne_pendiente_114_1('CO_SENA_CIA')          # CC-03: el cierre completa el mes
             </field>
             <field name="appears_on_payslip" eval="False"/>
         </record>
@@ -1842,23 +1951,19 @@ result = ibc * payslip._rule_parameter('l10n_co_pct_sena', payslip.date_from) / 
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">305</field>
             <field name="category_id" ref="hr_salary_rule_category_seguridad_social_cia"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
             <field name="condition_select">python</field>
             <field name="condition_python">
-# Exonerados si son beneficiarios de la Ley 1607/2012 (Art. 114-1 ET)
-# Empleados con salario &lt; 10 SMMLV están exonerados para ciertos empleadores
-# Criterio centralizado en res.company._is_exonerado_parafiscales --
-# unica fuente de verdad, compartida con CO_SALUD_CIA/CO_SENA_CIA y con
-# el wizard de PILA.
-ibc = result_rules['CO_IBC_PARAF']['total']  # IBC unico del recibo (H-017b)
-result = not employee.company_id._is_exonerado_parafiscales(ibc, payslip.date_from)
+# E.T. art. 114-1: la misma decisión por trabajador y mes que la salud patronal y la PILA (hr.payslip._ne_exoneracion_114_1). El aprendiz en etapa lectiva no paga parafiscales.
+result = payslip._ne_regimen_cotizante()['etapa'] != 'lectiva' and not payslip._ne_exonerado_114_1(result_rules)
             </field>
             <field name="amount_select">code</field>
             <field name="amount_python_compute">
 ibc = result_rules['CO_IBC_PARAF']['total']  # IBC unico del recibo (H-017b)
-result = ibc * payslip._rule_parameter('l10n_co_pct_icbf', payslip.date_from) / 100
+result = ibc * payslip._rule_parameter('l10n_co_pct_icbf', payslip._ne_fecha_parametros()) / 100 + payslip._ne_pendiente_114_1('CO_ICBF_CIA')          # CC-03: el cierre completa el mes
             </field>
             <field name="appears_on_payslip" eval="False"/>
         </record>
@@ -1878,6 +1983,7 @@ result = ibc * payslip._rule_parameter('l10n_co_pct_icbf', payslip.date_from) / 
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">310</field>
             <field name="category_id" ref="hr_salary_rule_category_provisiones"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1909,6 +2015,7 @@ else:
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">311</field>
             <field name="category_id" ref="hr_salary_rule_category_provisiones"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1939,6 +2046,7 @@ else:
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">312</field>
             <field name="category_id" ref="hr_salary_rule_category_provisiones"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
@@ -1962,7 +2070,7 @@ result = payslip._ne_regimen_cotizante()['causa_prestaciones']
 # Confirmado por Tech Lead leyendo hr_payslip.py real en el servidor
 # (_get_localdict/_get_payslip_lines) tras un AttributeError en la primera
 # corrida de test_provisiones.sh contra staging_produccion.
-pct = payslip._rule_parameter('l10n_co_pct_intereses_cesantias', payslip.date_from)
+pct = payslip._rule_parameter('l10n_co_pct_intereses_cesantias', payslip._ne_fecha_parametros())
 result = result_rules['CO_PROV_CESANTIAS']['total'] * pct / 100
             </field>
             <field name="appears_on_payslip" eval="False"/>
@@ -1975,6 +2083,7 @@ result = result_rules['CO_PROV_CESANTIAS']['total'] * pct / 100
             <field name="l10n_co_ne_vigilar_habitualidad" eval="False"/>
             <field name="l10n_co_ne_base_prima_cesantias" eval="False"/>
             <field name="l10n_co_ne_base_vacaciones" eval="False"/>
+            <field name="l10n_co_ne_promedia_variable" eval="False"/>
             <field name="sequence">313</field>
             <field name="category_id" ref="hr_salary_rule_category_provisiones"/>
             <field name="struct_id" ref="hr_payroll_structure_co_nomina"/>
